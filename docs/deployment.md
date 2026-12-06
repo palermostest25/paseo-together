@@ -34,7 +34,7 @@ Provider logins (Claude Code, Codex, OpenCode) are per backend: open a terminal 
 ## 4. Make the gateway the main thing: port 80 (and old Paseo on 18080)
 Target layout: **gateway on `127.0.0.1:80`** (Cloudflare Tunnel origin stays `http://localhost:80`, so nothing changes in Cloudflare) and your original Paseo on **`0.0.0.0:18080`** (LAN, same password as before). Signed-out visitors to `https://paseo.denby.dev/` see the sign-in page directly; no `/_pt` needed. Inside the Paseo UI a small round link (bottom-right) returns to the portal.
 
-Do this only after the gateway answers on its current port (`curl -s http://127.0.0.1:18080/_pt/readyz` -> `{"ok":true}`).
+Do this only after the gateway answers on its current port (`curl -sS http://127.0.0.1:18080/_pt/readyz` -> `{"ok":true}`).
 **Restarting the old Paseo stops every agent/session running inside it** (including any chat that is itself running in that Paseo) - do it when that is fine.
 ```bash
 # 1. move the OLD Paseo to 18080
@@ -45,8 +45,9 @@ systemctl restart paseo.service
 # 2. move the GATEWAY to 80 (the unit already grants CAP_NET_BIND_SERVICE)
 sed -i 's|^PT_LISTEN=.*|PT_LISTEN=127.0.0.1:80|' /etc/paseo-together/gateway.env
 systemctl restart paseo-together-gateway
-curl -s http://127.0.0.1:80/_pt/readyz
+sleep 3; curl -sS http://127.0.0.1:80/_pt/readyz
 ```
+To test that the gateway can bind a low port WITHOUT touching the old Paseo, first set `PT_LISTEN=127.0.0.1:81`, restart it, `sleep 3`, and `curl -sS http://127.0.0.1:81/_pt/readyz`.
 Rollback: restore `config.json.bak-before-together`, set `PT_LISTEN=127.0.0.1:18080`, restart both services.
 The gateway deliberately stays on loopback: it serves sign-in cookies marked Secure, which only work over the HTTPS hostname.
 
