@@ -15,8 +15,7 @@ sudoedit /etc/paseo-together/gateway.env        # set PT_PUBLIC_URL / PT_ALLOWED
 
 ## 2. First administrator (terminal, once; no default password)
 ```bash
-set -a; . /etc/paseo-together/gateway.env; set +a
-sudo -u pt-gateway --preserve-env=PT_DB,PT_QUEUE_DIR,PT_PUBLIC_URL node /opt/paseo-together/current/gateway/dist/cli.js create-admin sam
+sudo -u pt-gateway bash -c 'set -a; . /etc/paseo-together/gateway.env; set +a; exec node --disable-warning=ExperimentalWarning /opt/paseo-together/current/gateway/dist/cli.js create-admin sam'
 sudo systemctl start paseo-together-gateway
 ```
 Open `http://<lxc-ip>:18080/_pt/`, sign in. **Administration → Add a user** creates your friend with a temporary password; they must choose their own at first sign-in.
