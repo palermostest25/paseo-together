@@ -5,7 +5,7 @@ The installer **never touches** the existing `paseo.service`, port 80, `/home/pa
 ## 1. Install (root, staged)
 ```bash
 # from the GitHub release (private repo: download with your authenticated gh, no tokens in URLs)
-gh release download v0.1.0 -R <owner>/paseo-together -p 'paseo-together-0.1.0.tgz' -p SHA256SUMS
+gh release download v0.1.0 -R palermostest25/paseo-together -p 'paseo-together-0.1.0.tgz' -p SHA256SUMS
 sha256sum -c SHA256SUMS
 tar -xzOf paseo-together-0.1.0.tgz package/scripts/install.sh > install.sh   # read it before running
 sudo bash install.sh --tarball paseo-together-0.1.0.tgz --sha256 "$(cut -d' ' -f1 SHA256SUMS)" --dry-run
