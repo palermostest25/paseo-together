@@ -12,7 +12,7 @@ import { can, type Action, type Principal, type SpaceInfo, type SpaceRole } from
 import { FailureLimiter } from "./ratelimit.ts";
 import { BackendRegistry, ProvisionQueue } from "./backends.ts";
 import { WorkerHub } from "./workerctl.ts";
-import { LiveRegistry, isBlockedBackendPath, isSafeRequestTarget, proxyHttp, proxyWebSocket, rejectWebSocket } from "./proxy.ts";
+import { LiveRegistry, isBlockedBackendPath, isSafeRequestTarget, hintFor, proxyHttp, proxyWebSocket, rejectWebSocket } from "./proxy.ts";
 
 export interface GatewayConfig {
   dbPath: string;
@@ -22,6 +22,7 @@ export interface GatewayConfig {
   allowedHosts: string[]; // hostnames (no port) accepted in Host/Origin
   cookieSecure: boolean;
   trustLoopbackProxy: boolean; // honor CF-Connecting-IP / X-Forwarded-For only when the TCP peer is loopback
+  trustedProxies?: string[]; // ...or when the TCP peer is exactly one of these addresses (e.g. a cloudflared host on the LAN)
   backendsFile: string;
   secretsRoot: string;
   controlSocket: string;
@@ -42,6 +43,7 @@ export function configFromEnv(env = process.env): GatewayConfig {
     allowedHosts: (env.PT_ALLOWED_HOSTS ?? new URL(publicUrl).hostname).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
     cookieSecure: env.PT_COOKIE_SECURE ? env.PT_COOKIE_SECURE === "1" : publicUrl.startsWith("https:"),
     trustLoopbackProxy: env.PT_TRUST_LOOPBACK_PROXY === "1",
+    trustedProxies: (env.PT_TRUSTED_PROXIES ?? "").split(",").map((x) => x.trim().replace(/^::ffff:/, "")).filter(Boolean),
     backendsFile: env.PT_BACKENDS_FILE ?? "/var/lib/paseo-together/registry/backends.json",
     secretsRoot: env.PT_SECRETS_ROOT ?? "/var/lib/paseo-together/secrets",
     controlSocket: env.PT_CONTROL_SOCKET ?? "/run/paseo-together/gateway-control.sock",
@@ -101,7 +103,8 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
   const clientIp = (req: IncomingMessage): string => {
     const peer = req.socket.remoteAddress ?? "unknown";
     const loop = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
-    if (config.trustLoopbackProxy && loop) {
+    const listed = (config.trustedProxies ?? []).includes(peer.replace(/^::ffff:/, ""));
+    if ((config.trustLoopbackProxy && loop) || listed) {
       const cf = req.headers["cf-connecting-ip"];
       if (typeof cf === "string" && cf) return cf.trim().slice(0, 64);
       const xff = req.headers["x-forwarded-for"];
@@ -442,7 +445,8 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
     if (path.startsWith("/admin/")) {
       requireAdmin(a);
       if (method === "GET" && path === "/admin/users") {
-        return sendJson(res, 200, { users: store.listUsers().map((u) => ({ id: u.id, username: u.username, displayName: u.displayName, role: u.role, disabled: u.disabled })) });
+        const act = store.userActivity();
+        return sendJson(res, 200, { users: store.listUsers().map((u) => ({ id: u.id, username: u.username, displayName: u.displayName, role: u.role, disabled: u.disabled, mustChangePassword: u.mustChangePassword, lastSeenAt: act.get(u.id)?.lastSeenAt ?? null, openSessions: act.get(u.id)?.openSessions ?? 0 })) });
       }
       if (method === "GET" && path === "/admin/audit") return sendJson(res, 200, { events: store.recentAudit(200) });
       if (method === "POST" && path === "/admin/users") {
@@ -459,6 +463,20 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
         queue.request(ref, "personal", username);
         store.audit(a.user.id, "user.created", user.username, ip, { role });
         return sendJson(res, 201, { id: user.id });
+      }
+      m = /^\/admin\/users\/(\d+)\/role$/.exec(path);
+      if (m && method === "POST") {
+        const target = store.getUser(Number(m[1]));
+        if (!target) throw new HttpError(404, "No such user.");
+        const role = (await readJson(req)).role;
+        if (role !== "admin" && role !== "member") throw new HttpError(400, "Role must be admin or member.");
+        if (role === target.role) return sendJson(res, 200, { ok: true });
+        // Admins manage accounts only; they get no access to anyone's projects. Keep at least one usable admin at all times.
+        if (role === "member" && target.role === "admin" && !target.disabled && store.adminCount() <= 1) throw new HttpError(409, "There must always be at least one active administrator. Promote someone else first.");
+        if (role === "admin" && target.disabled) throw new HttpError(409, "Enable this account before making it an administrator.");
+        store.setRole(target.id, role);
+        store.audit(a.user.id, role === "admin" ? "user.promoted" : "user.demoted", target.username, ip);
+        return sendJson(res, 200, { ok: true });
       }
       m = /^\/admin\/users\/(\d+)\/(disable|enable|reset-password|revoke-sessions)$/.exec(path);
       if (m && method === "POST") {
@@ -582,7 +600,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
           }
           throw target;
         }
-        proxyHttp(req, res, target.backend, target.secret, { dock: wantsHtml }); // browser page loads get the small "Spaces" link
+        proxyHttp(req, res, target.backend, target.secret, { dock: wantsHtml, hint: wantsHtml ? hintFor(config.publicUrl, String(req.headers.host ?? "")) : undefined }); // browser page loads: portal link + auto-connect hint
       } catch (e) {
         if (res.headersSent) return void res.destroy();
         if (e instanceof HttpError) return sendJson(res, e.status, { error: e.message });

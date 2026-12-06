@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# paseo-together: one command for everything you do on the host. Installed to /usr/local/bin by the installer.
+#   sudo paseo-together doctor                   health check of everything (prints no secrets)
+#   sudo paseo-together create-admin <user>      first administrator / rescue
+#   sudo paseo-together set-role <user> admin|member
+#   sudo paseo-together reset-password <user>
+#   sudo paseo-together enable <user>
+#   sudo paseo-together list-users
+#   sudo paseo-together config                   show settings;  config set KEY=VALUE [KEY=VALUE...]  (restarts the gateway)
+#   sudo paseo-together backup [dir]
+#   sudo paseo-together logs [gateway|backends|provision]
+#   sudo paseo-together version
+set -euo pipefail
+ENV=/etc/paseo-together/gateway.env
+CUR=/opt/paseo-together/current
+[ "$(id -u)" = 0 ] || { echo "run with sudo: sudo paseo-together $*" >&2; exit 1; }
+[ -f "$ENV" ] || { echo "Paseo Together is not installed ($ENV missing)." >&2; exit 1; }
+
+cli() { sudo -u pt-gateway bash -c 'set -a; . /etc/paseo-together/gateway.env; set +a; exec node --disable-warning=ExperimentalWarning /opt/paseo-together/current/gateway/dist/cli.js "$@"' _ "$@"; }
+val() { grep -E "^$1=" "$ENV" | tail -1 | cut -d= -f2- || true; }
+ok() { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+bad() { printf '  \033[31m✗\033[0m %s\n' "$*"; FAIL=1; }
+warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
+FAIL=0
+
+doctor() {
+  local listen port pub host
+  listen="$(val PT_LISTEN)"; listen="${listen:-127.0.0.1:18080}"; port="${listen##*:}"; pub="$(val PT_PUBLIC_URL)"
+  echo "Paseo Together $(cat "$CUR/VERSION" 2>/dev/null || echo '?')"
+  echo; echo "Gateway"
+  systemctl is-active --quiet paseo-together-gateway && ok "service running" || bad "service not running (journalctl -u paseo-together-gateway -n 30)"
+  if curl -fsS --max-time 5 "http://127.0.0.1:$port/_pt/readyz" >/dev/null 2>&1; then ok "answers on port $port ($listen)"; else bad "does not answer on 127.0.0.1:$port"; fi
+  systemctl is-active --quiet paseo-together-provision.path && ok "provisioner watching" || bad "provisioner not active"
+  echo; echo "Settings"
+  echo "    public URL     : ${pub:-unset}"; echo "    listen         : $listen"
+  echo "    allowed hosts  : $(val PT_ALLOWED_HOSTS)"; echo "    trusted proxies: $(val PT_TRUSTED_PROXIES)$([ "$(val PT_TRUST_LOOPBACK_PROXY)" = 1 ] && echo ' (+ loopback)')"
+  case "$pub" in https://*) [ "$(val PT_COOKIE_SECURE)" = 0 ] && warn "PT_COOKIE_SECURE=0 with an https address: sign-in cookies are not marked Secure (fine for testing, remove for production: paseo-together config set PT_COOKIE_SECURE=)";; esac
+  case "$listen" in 0.0.0.0:*|\[::\]:*) warn "listening on every interface: keep this host's firewall closed to the internet (only your tunnel should reach it)";; esac
+  if [ -n "$pub" ]; then
+    case "$pub" in https://*)
+      if curl -fsS --max-time 8 "$pub/_pt/readyz" >/dev/null 2>&1; then ok "public address reachable: $pub"; else warn "public address not reachable from this host: $pub (tunnel/DNS/or this host cannot resolve it)"; fi;;
+    esac
+  fi
+  echo; echo "People"
+  cli list-users 2>/dev/null | sed 's/^/    /' || bad "cannot read users"
+  echo; echo "Private environments (one per space)"
+  local n=0 ref u p s st
+  for u in $(systemctl list-units --no-legend --plain 'paseo-together-backend@*' 2>/dev/null | awk '{print $1}'); do
+    ref="${u#paseo-together-backend@}"; ref="${ref%.service}"; n=$((n+1))
+    st="$(systemctl is-active "$u" || true)"
+    p="$(node -e 'try{const r=require("/var/lib/paseo-together/registry/backends.json");const b=(r.backends||r)[process.argv[1]];console.log(b&&(b.port||b.url?.split(":").pop())||"")}catch{}' "$ref" 2>/dev/null || true)"
+    s="/var/lib/paseo-together/secrets/$ref/daemon-secret"
+    if [ "$st" = active ]; then
+      if [ -n "$p" ] && curl -fsS --max-time 5 "http://127.0.0.1:$p/api/health" >/dev/null 2>&1; then ok "$ref running, healthy (port $p)"; else bad "$ref running but not answering health"; fi
+    else bad "$ref $st"; fi
+    if [ -f "$s" ]; then
+      local perm; perm="$(stat -c '%a %U:%G' "$s")"
+      case "$perm" in "640 "*":pt-gateway") ok "$ref secret file permissions $perm";; *) bad "$ref secret file permissions $perm (expected 640 <user>:pt-gateway)";; esac
+    else warn "$ref has no secret file yet"; fi
+  done
+  [ "$n" -gt 0 ] || warn "no private environments yet (they are created when you add a user)"
+  echo; echo "Existing Paseo"
+  if systemctl list-unit-files paseo.service >/dev/null 2>&1 && systemctl is-active --quiet paseo.service; then ok "paseo.service untouched and running"; else warn "paseo.service not running (not managed by Paseo Together)"; fi
+  echo; [ "$FAIL" = 0 ] && echo "All good." || { echo "Some checks failed (see ✗ above)."; exit 1; }
+}
+
+config_set() {
+  [ $# -gt 0 ] || { echo "usage: paseo-together config set KEY=VALUE [KEY=VALUE...]" >&2; exit 2; }
+  cp -a "$ENV" "$ENV.bak"
+  for kv in "$@"; do
+    local k="${kv%%=*}" v="${kv#*=}"
+    [[ "$k" =~ ^PT_[A-Z_]+$ ]] || { echo "refusing to set '$k' (only PT_* settings)" >&2; exit 2; }
+    [[ "$v" != *$'\n'* ]] || { echo "bad value" >&2; exit 2; }
+    sed -i "/^$k=/d;/^# *$k=/d" "$ENV"
+    [ -z "$v" ] || printf '%s=%s\n' "$k" "$v" >> "$ENV"
+  done
+  systemctl restart paseo-together-gateway
+  echo "saved (previous settings kept in $ENV.bak). Gateway restarted."
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  doctor|status) doctor;;
+  create-admin|reset-password|set-role|enable|list-users) cli "$cmd" "$@";;
+  config) if [ "${1:-}" = set ]; then shift; config_set "$@"; else grep -vE '^\s*$' "$ENV"; fi;;
+  backup) bash "$CUR/scripts/backup.sh" "$@";;
+  logs) case "${1:-gateway}" in gateway) journalctl -u paseo-together-gateway -n 80 --no-pager;; backends) journalctl -u 'paseo-together-backend@*' -n 80 --no-pager;; provision) journalctl -u paseo-together-provision -n 80 --no-pager;; *) echo "gateway|backends|provision" >&2; exit 2;; esac;;
+  version) cat "$CUR/VERSION";;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; [ "$cmd" = help ] || exit 2;;
+esac

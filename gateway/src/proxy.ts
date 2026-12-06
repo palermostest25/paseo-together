@@ -42,7 +42,35 @@ export function injectDock(html: string): string {
   return html.includes("</body>") ? html.replace("</body>", () => `${DOCK_TAG}</body>`) : html + DOCK_TAG;
 }
 
-export function proxyHttp(req: IncomingMessage, res: ServerResponse, backend: Backend, secret: string, opts: { dock?: boolean } = {}): void {
+export interface ConnectionHint {
+  listen: string; // host:port the browser must connect to (the gateway's public address, never the loopback backend)
+  useTls: boolean;
+}
+
+/** The address the browser used to reach the gateway. TLS is assumed only for the configured public https hostname. */
+export function hintFor(publicUrl: string, hostHeader: string): ConnectionHint {
+  const pub = new URL(publicUrl);
+  const host = hostHeader.toLowerCase();
+  const hostname = host.replace(/:\d+$/, "");
+  const useTls = pub.protocol === "https:" && hostname === pub.hostname.toLowerCase();
+  return { listen: /:\d+$/.test(host) ? host : `${host}:${useTls ? 443 : 80}`, useTls };
+}
+
+const HINT_RE = /<script>window\.__PASEO_INITIAL_DAEMON_CONNECTION__=[^<]*<\/script>/;
+
+/**
+ * The daemon builds the web UI's "connect to this host" hint from the Host header it sees, which behind the gateway is
+ * the private loopback backend. Replace it with the address the browser actually used so the stock UI connects to the
+ * gateway (and is authenticated by the sign-in cookie) with no manual host setup.
+ */
+export function rewriteConnectionHint(html: string, hint: ConnectionHint): string {
+  const json = JSON.stringify({ listen: hint.listen, useTls: hint.useTls, label: "Paseo Together" }).replace(/</g, "\\u003C").replace(/>/g, "\\u003E").replace(/&/g, "\\u0026");
+  const tag = `<script>window.__PASEO_INITIAL_DAEMON_CONNECTION__=${json}</script>`;
+  if (HINT_RE.test(html)) return html.replace(HINT_RE, () => tag);
+  return /<\/head>/i.test(html) ? html.replace(/<\/head>/i, () => `${tag}</head>`) : tag + html;
+}
+
+export function proxyHttp(req: IncomingMessage, res: ServerResponse, backend: Backend, secret: string, opts: { dock?: boolean; hint?: ConnectionHint } = {}): void {
   const target = new URL(backend.url);
   const headers: http.OutgoingHttpHeaders = {};
   for (const [k, v] of Object.entries(req.headers)) {
@@ -72,7 +100,8 @@ export function proxyHttp(req: IncomingMessage, res: ServerResponse, backend: Ba
           else chunks.push(c);
         });
         ur.on("end", () => {
-          const body = injectDock(Buffer.concat(chunks).toString("utf8"));
+          let body = injectDock(Buffer.concat(chunks).toString("utf8"));
+          if (opts.hint) body = rewriteConnectionHint(body, opts.hint);
           delete out.etag;
           out["content-length"] = Buffer.byteLength(body);
           res.writeHead(200, out);

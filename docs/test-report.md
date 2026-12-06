@@ -1,17 +1,26 @@
-# Test report — v0.1.0 (pre-release)
+# Test report — v0.2.0
 
-Environment: Debian 13 LXC, Node 22.23, **Paseo 0.19.2 (real daemons)**, run as an unprivileged user **without root/sudo, systemd access, or a browser**.
-Automated: **55 tests, 55 pass, 0 fail, 0 skipped** (`npm run typecheck && npm test && npm run test:integration`).
+Environment: Debian 13 LXC, Node 22.23, **Paseo 0.19.2 (real daemons)**, run as an unprivileged user **without root/sudo or systemd access** (a real headless Chromium was used for the browser checks).
+Automated: **58 tests pass, 0 fail**, plus 1 optional real-browser test (`npm run typecheck && npm test && npm run test:integration`; `PT_E2E_TOOLS=… npm run test:e2e`).
 
 | Suite | Tests | What it covers |
 |---|---|---|
-| `gateway/test` | 31 | policy, scrypt, tokens, rate limiter, login/logout, concurrent sessions, CSRF, origin/host checks, header stripping + secret injection, ACLs, share/unshare with live-WebSocket cut, sweeper, expiry, password change, forced change, disable user, audit hygiene |
+| `gateway/test` | 33 | policy, connection-hint rewrite, trusted-proxy IP handling, two-administrator promote/demote with last-admin guard, scrypt, tokens, rate limiter, login/logout, concurrent sessions, CSRF, origin/host checks, header stripping + secret injection, ACLs, share/unshare with live-WebSocket cut, sweeper, expiry, password change, forced change, disable user, audit hygiene |
 | `worker/test` | 10 | env allow-list, forced daemon config, device-flow parser, GitHub identity isolation (fake `gh`; real `gh` with an empty config dir), provisioner validation (hostile input), EPIPE crash regression |
 | `tests/integration` | 10 | **real Paseo 0.19.2** daemons launched by our worker behind the real gateway; Paseo's own client library connecting through the gateway without any daemon password; **the same client library used as a native app with only an app password (no cookie/Origin), incl. "password required"/"incorrect password" errors**; Sam's project absent from Jay's daemon; worker↔hub HMAC control channel incl. impostors; killing one backend doesn't affect another |
-| `tests/ui` | 4 | `portal.js` executed in **jsdom** (not a real browser) against the real gateway: login error, login, admin vs member UI, sign-out, create shared space, invite, XSS-safe rendering. (This found and fixed a real bug: the login error was being wiped.) |
+| `tests/ui` | 5 | `portal.js` executed in **jsdom** against the real gateway: sign-in error/success, admin vs member nav, sign-out, shared space + invite (XSS-safe), app password create/revoke, add a second administrator end-to-end, no inline styles |
+| `tests/e2e` | 1 (optional) | **real Chromium + real Paseo daemon + the stock Paseo web UI** through the gateway: sign in, land in the workspace, host auto-registered, no credential in browser storage, portal edge tab present. Verified to fail without the connection-hint fix |
+
+Also done by hand with real Chromium: screenshots of every portal screen at desktop and phone sizes, dark and light (layout, wrapping, focus ring, dialogs).
 
 ## Bugs found and fixed
 0. **(found on the first real install, NOT by my tests) Gateway and provisioner exited silently when started via a symlink.** My tests ran the code directly, never through `/opt/paseo-together/current`. Regression tests now launch both through a symlink (verified failing without the fix). Fixed in v0.1.2; v0.1.0 and v0.1.1 are affected.
+
+0b. **(found by a real browser, v0.2.0)** After sign-in the stock Paseo UI showed "Welcome to Paseo: Connect your computer": the daemon injects a connection hint built from the Host header, which behind the gateway is its private loopback address. Fixed by rewriting the hint; guarded by the real-browser test.
+0c. **(v0.2.0)** The old portal used inline `style=` attributes, which the page's own CSP silently blocked in real browsers; the new portal uses none (asserted by tests).
+0d. **(v0.2.0)** My own jsdom tests had a false pass: synthetic `Event("click")` does not submit forms in jsdom, so confirm dialogs were never exercised. Helpers now use real `MouseEvent`s and assert outcomes, not dialog text.
+
+0e. **(found by a real browser, v0.2.0)** Switching between a private and a shared space kept the first daemon's identity in the browser's stored host entry (and a previous user's cached state would survive on a shared browser). The portal now clears the app's browser storage on sign-in/sign-out/space switch; covered by the real-browser test.
 
 ## Bugs found by these tests and fixed before release
 1. **Worker crash on `EPIPE`** (found by an intermittent integration failure, ~1 run in 5): a child (`gh`) exiting before reading stdin raised an unhandled stream error that killed the worker and orphaned its control connection. Fixed; deterministic regression test fails 3/3 without the fix.
@@ -41,10 +50,10 @@ Legend: **PASS** automated and passing · **PARTIAL** part verified, gap stated 
 | Separate GitHub | PARTIAL | per-backend `GH_CONFIG_DIR`/`HOME`/`GIT_CONFIG_GLOBAL`, env scrub, real-`gh` empty-config check, status through the full hub→worker→gh path. **Real device login, push, PR creation, authorship not exercised** (needs an interactive GitHub login). |
 | GitHub logout | PASS | with fake `gh`: one backend's logout leaves the other's login intact |
 | Provider selection | NOT IMPLEMENTED | each backend has its own providers/Accounts plugin by construction; no shared/team profile management, no automated plugin install |
-| Management | PARTIAL | portal admin endpoints are admin-only (tested). Plugin allow-listing for shared spaces not implemented |
+| Management | PARTIAL | two administrators, promote/demote with last-admin guard, disable/enable, reset password, sign-out-everywhere, activity log: all tested. Plugin allow-listing for shared spaces not implemented |
 | Session security | PASS | expiry (absolute+idle), CSRF, rate limiting, revoked sessions, unauthorized/cross-origin WebSocket |
-| Mobile usability | NOT TESTED | responsive CSS only; no browser available to verify |
-| Native apps / app.paseo.sh | PARTIAL | verified with Paseo's own client library (the code the apps share) incl. CORS preflight and auth errors; **not tried with the real iOS/Android/desktop binaries or the hosted app.paseo.sh** |
+| Mobile usability | PARTIAL | verified in real Chromium at phone width (layout, tab bar, dialogs, forms); **not on a real phone** (touch, keyboards, safe areas, home-screen PWA) |
+| Native apps / app.paseo.sh | PARTIAL | verified with Paseo's own client library (the code the apps share) incl. CORS preflight and auth errors; **not tried with the real iOS/Android/desktop binaries or the hosted app.paseo.sh**. The in-browser Paseo UI is verified in real Chromium |
 | Restart/reboot | NOT TESTED (first real install exposed the symlink bug above) | needs the systemd install; units pass `systemd-analyze verify` syntax checks only |
 | Upgrade/rollback | NOT TESTED | `install.sh`/`rollback.sh` written and `bash -n` checked; tarball builds reproducibly; never executed as root |
 | Secrets | PARTIAL | tests assert the daemon secret/hashes never appear in browser responses or audit rows. Logs/diagnostics not scanned. |

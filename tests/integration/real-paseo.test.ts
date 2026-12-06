@@ -93,6 +93,9 @@ test("real Paseo web UI loads through the gateway after login (and not before)",
   assert.equal(page.status, 200); assert.match(page.text, /<html/i);
   assert.match(page.text, /_expo\/static\/js\/web\/index-/, "the real Paseo app shell is intact");
   assert.ok(page.text.includes('<script src="/_pt/dock.js" defer></script>'), "with the portal link injected");
+  const hint = /__PASEO_INITIAL_DAEMON_CONNECTION__=(\{[^<]*\})<\/script>/.exec(page.text);
+  assert.ok(hint, "the real daemon's connection hint is present");
+  assert.equal(JSON.parse(hint![1]).listen, `127.0.0.1:${gwPort}`, "the app is told to connect to the gateway, not the daemon's private port");
   const st = await get(gwPort, "/api/status", { host: `127.0.0.1:${gwPort}`, cookie: sam.cookie });
   assert.equal(st.status, 200);
   const secret = readFileSync(join(dir, "secrets/u-sam00000002/daemon-secret"), "utf8").trim();

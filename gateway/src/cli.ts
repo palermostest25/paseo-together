@@ -2,6 +2,8 @@
 //   ptctl create-admin <username>      (prompts for password; first-run bootstrap, no default credentials)
 //   ptctl reset-password <username>
 //   ptctl list-users
+//   ptctl set-role <username> admin|member     (rescue: regain an administrator)
+//   ptctl enable <username>
 //   ptctl backup <dest.db>
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
@@ -61,10 +63,24 @@ async function main(): Promise<void> {
     store.revokeUserSessions(user.id);
     store.audit(null, "password.reset.cli", user.username, null);
     console.log("Password reset; all sessions revoked. (Live streams close within seconds.)");
+  } else if (cmd === "set-role") {
+    const user = store.getUserByName((arg ?? "").toLowerCase());
+    const role = process.argv[4];
+    if (!user || (role !== "admin" && role !== "member")) throw new Error("usage: ptctl set-role <username> admin|member");
+    if (role === "member" && user.role === "admin" && !user.disabled && store.adminCount() <= 1) throw new Error("There must always be at least one active administrator.");
+    store.setRole(user.id, role);
+    store.audit(null, role === "admin" ? "user.promoted.cli" : "user.demoted.cli", user.username, null);
+    console.log(`${user.username} is now ${role === "admin" ? "an administrator" : "a member"}.`);
+  } else if (cmd === "enable") {
+    const user = store.getUserByName((arg ?? "").toLowerCase());
+    if (!user) throw new Error("No such user.");
+    store.setDisabled(user.id, false);
+    store.audit(null, "user.enable.cli", user.username, null);
+    console.log(`${user.username} enabled.`);
   } else if (cmd === "list-users") {
     for (const u of store.listUsers()) console.log(`${u.username}\t${u.role}${u.disabled ? "\tdisabled" : ""}`);
   } else {
-    console.error("commands: create-admin <user> | reset-password <user> | list-users | backup <dest>");
+    console.error("commands: create-admin <user> | reset-password <user> | set-role <user> admin|member | enable <user> | list-users | backup <dest>");
     process.exit(2);
   }
 }

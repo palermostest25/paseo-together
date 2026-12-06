@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+- **Fix (blocker for browser use):** the stock Paseo web UI showed "Welcome to Paseo: Connect your computer" after sign-in because the daemon told the browser to connect to its private loopback address. The gateway now rewrites that hint to the address the browser used (https only for the configured public hostname). Verified with the real UI in a real Chromium; an optional E2E test guards it.
+- **Portal redesign** in Paseo's own visual language (its dark/light tokens, green accent, sidebar on desktop, tab bar on phones), consistent dialogs/toasts instead of browser prompts, sign-in at the site root, themed Apps / GitHub / Account / Admin screens. No inline styles (the page CSP forbids them; the old portal's were being ignored).
+- **Administration:** promote/demote administrators with a last-active-admin guard, per-user status (last seen, temporary password, disabled), sign-out-everywhere, activity log with usernames, suggested strong temporary passwords with a one-time hand-over card.
+- **Operations:** `paseo-together` command (`doctor`, `create-admin`, `set-role`, `reset-password`, `enable`, `config set`, `backup`, `logs`); `PT_TRUSTED_PROXIES` so a tunnel on another machine keeps real client IPs for rate limits and logs.
+- Privacy: the portal clears the Paseo UI's browser storage on sign-in, sign-out and when switching spaces, so a shared browser never shows the previous user's cache and each space gets its own identity (found in a real browser: the stored host kept the first daemon's identity after switching).
+- Edge tab ("P") replaces the corner button inside the Paseo UI; installer always restarts the gateway.
+- Tests: 58 automated (+1 optional real-browser).
+
 ## 0.1.2
 - **Fix (blocker):** gateway and provisioner exited silently when started through the `/opt/paseo-together/current` symlink (path-equality "is main" check). Both now compare real paths; regression tests launch them via a symlink.
 - Sign-in page is served at `/` for signed-out browsers (no redirect to `/_pt/`); after sign-in you land in your Paseo UI; a small link in the Paseo UI returns to the portal.

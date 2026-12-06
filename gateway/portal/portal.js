@@ -1,192 +1,471 @@
 "use strict";
+// Paseo Together portal. Plain JS, no dependencies. Everything is built with textContent / DOM nodes (never innerHTML),
+// and no inline styles are used (the page's CSP forbids them).
 (() => {
-  const app = document.getElementById("app");
+  const root = document.getElementById("app");
+  const toasts = document.getElementById("toasts");
   let csrf = "";
   let me = null;
+  let pollTimer = null;
+  let renderToken = 0;
+  let lastRoute = "";
+  let handover = null; // { title, username, password } shown once after creating a user / resetting a password
 
+  // ---------- tiny DOM helpers ----------
   const el = (tag, props = {}, ...kids) => {
     const n = document.createElement(tag);
-    for (const [k, v] of Object.entries(props)) {
+    for (const [k, v] of Object.entries(props || {})) {
       if (k === "class") n.className = v;
       else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
       else if (v !== false && v != null) n.setAttribute(k, v === true ? "" : String(v));
     }
-    for (const kid of kids.flat()) if (kid != null) n.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+    for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) n.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
     return n;
   };
-  const api = async (method, path, body) => {
+  const SVG = "http://www.w3.org/2000/svg";
+  const ICONS = {
+    folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+    phone: "M8 3h8a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM11 18h2",
+    github: "M9 19c-4 1.5-4-2-6-2m12 4v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12 12 0 0 0-6.2 0C6.500 2.800 5.400 3.100 5.400 3.100a4.200 4.200 0 0 0-.1 3.200A4.600 4.600 0 0 0 4 9.500c0 4.600 2.700 5.700 5.500 6-.6.600-.6 1.200-.5 2V21",
+    user: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z",
+    shield: "M12 3l8 3v6c0 4.500-3.400 8.300-8 9-4.600-.7-8-4.500-8-9V6z",
+  };
+  const icon = (name) => {
+    const s = document.createElementNS(SVG, "svg");
+    s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("aria-hidden", "true");
+    const p = document.createElementNS(SVG, "path"); p.setAttribute("d", ICONS[name]); s.append(p);
+    return s;
+  };
+  const initial = (s) => (String(s || "?").trim()[0] || "?").toUpperCase();
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function toast(msg, bad) {
+    const t = el("div", { class: "toast" + (bad ? " bad" : "") }, msg);
+    toasts.append(t);
+    setTimeout(() => t.remove(), bad ? 6000 : 3200);
+  }
+  async function copy(text, what) {
+    try { await navigator.clipboard.writeText(text); toast((what || "Copied") + " copied"); }
+    catch { toast("Press and hold to copy", true); }
+  }
+  function ago(ms) {
+    if (!ms) return "never";
+    const s = Math.round((Date.now() - ms) / 1000);
+    if (s < 45) return "just now";
+    const units = [["minute", 60], ["hour", 3600], ["day", 86400], ["month", 2592000], ["year", 31536000]];
+    let best = ["minute", 60];
+    for (const u of units) if (s >= u[1]) best = u;
+    const n = Math.max(1, Math.round(s / best[1]));
+    return n + " " + best[0] + (n === 1 ? "" : "s") + " ago";
+  }
+
+  // The Paseo web UI keeps its host list and caches in this origin's browser storage, keyed by daemon identity. Clear it on
+  // sign-out (so the next person on a shared browser never sees the previous user's cache) and when switching spaces (a
+  // different daemon must not inherit another space's identity). Paseo re-registers itself automatically on the next load.
+  async function wipeAppStorage() {
+    try { localStorage.clear(); sessionStorage.clear(); } catch { /* storage unavailable */ }
+    try { if (window.indexedDB && indexedDB.databases) for (const d of await indexedDB.databases()) if (d.name) indexedDB.deleteDatabase(d.name); } catch { /* best effort */ }
+    try { if (window.caches) for (const k of await caches.keys()) await caches.delete(k); } catch { /* best effort */ }
+  }
+
+  // ---------- API ----------
+  async function api(method, path, body) {
     const headers = {};
     if (body !== undefined) headers["content-type"] = "application/json";
     if (method !== "GET") headers["x-pt-csrf"] = csrf;
     const r = await fetch("/_pt/api" + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: "same-origin" });
     let data = {};
-    try { data = await r.json(); } catch { /* empty */ }
-    if (!r.ok) { const e = new Error(data.error || "Request failed (" + r.status + ")"); e.status = r.status; e.isLogin = path === "/login"; throw e; }
+    try { data = await r.json(); } catch { /* empty body */ }
+    if (!r.ok) {
+      const e = new Error(data.error || "Something went wrong (" + r.status + ")");
+      e.status = r.status; e.isLogin = path === "/login";
+      throw e;
+    }
     return data;
-  };
-  const errBox = () => el("p", { class: "err", role: "alert" });
-  const run = (box, fn) => async (ev) => {
-    ev && ev.preventDefault && ev.preventDefault();
-    box.textContent = "";
-    try { await fn(); } catch (e) { box.textContent = e.message; if (e.status === 401 && !e.isLogin) await boot(); /* session expired: back to login */ }
+  }
+  // Wrap a click/submit handler: shows errors (inline box and toast), sends the user back to sign-in if the session ended.
+  const act = (fn, box) => async (ev) => {
+    if (ev && ev.preventDefault) ev.preventDefault();
+    if (box) box.textContent = "";
+    const btn = ev && ev.currentTarget && ev.currentTarget.matches && ev.currentTarget.matches("button") ? ev.currentTarget : null;
+    if (btn) btn.disabled = true;
+    try { await fn(); }
+    catch (e) {
+      if (e.status === 401 && !e.isLogin) { await boot(); return; }
+      if (box) box.textContent = e.message; else toast(e.message, true);
+    } finally { if (btn && btn.isConnected) btn.disabled = false; }
   };
 
+  // ---------- themed dialogs ----------
+  // ask({ title, body, ok, danger, fields:[{name,label,type,placeholder,value,hint,required,minlength,autocomplete}] }) -> values | null
+  function ask(opts) {
+    return new Promise((resolve) => {
+      const dlg = el("dialog");
+      const err = el("p", { class: "err", role: "alert" });
+      const inputs = (opts.fields || []).map((f) => ({ f, input: el(f.type === "select" ? "select" : "input", { name: f.name, type: f.type === "select" ? null : f.type || "text", placeholder: f.placeholder || "", value: f.value || "", required: f.required !== false, minlength: f.minlength, maxlength: f.maxlength, autocomplete: f.autocomplete || "off", autocapitalize: "none", spellcheck: "false" }, ...(f.options || []).map((o) => el("option", { value: o[0] }, o[1]))) }));
+      const finish = (v) => { if (dlg.open) dlg.close(); dlg.remove(); resolve(v); };
+      const cancel = el("button", { type: "button", class: "btn", "data-cancel": "" }, opts.cancel || "Cancel");
+      const ok = el("button", { type: "submit", class: "btn " + (opts.danger ? "danger solid" : "primary"), "data-confirm": "" }, opts.ok || "Continue");
+      const form = el("form", { onsubmit: async (ev) => {
+        ev.preventDefault();
+        const values = {}; for (const { f, input } of inputs) values[f.name] = input.value;
+        if (opts.validate) { const m = await opts.validate(values); if (m) { err.textContent = m; return; } }
+        if (opts.run) { ok.disabled = true; try { await opts.run(values); } catch (e) { err.textContent = e.message; ok.disabled = false; return; } }
+        finish(values);
+      } },
+        el("h3", {}, opts.title),
+        opts.body ? el("p", {}, opts.body) : null,
+        ...inputs.map(({ f, input }) => [el("label", {}, f.label), input, f.hint ? el("p", { class: "field-hint" }, f.hint) : null]),
+        err,
+        el("div", { class: "foot" }, cancel, ok));
+      cancel.addEventListener("click", () => finish(null));
+      dlg.addEventListener("cancel", (ev) => { ev.preventDefault(); finish(null); });
+      dlg.append(el("div", { class: "dlg" }, form));
+      document.body.append(dlg); dlg.showModal();
+      const first = inputs[0] && inputs[0].input; if (first) first.focus();
+    });
+  }
+  const confirmAsk = (title, body, ok, danger) => ask({ title, body, ok, danger: danger !== false }).then((v) => v !== null);
+
+  // ---------- sign-in ----------
+  function authShell(...kids) {
+    root.replaceChildren(el("div", { class: "auth" }, el("div", { class: "auth-card" },
+      el("div", { class: "brand" }, el("span", { class: "mark" }, "P"), "Paseo Together"), ...kids)));
+  }
   function loginView() {
-    const err = errBox();
-    const u = el("input", { id: "u", name: "username", autocomplete: "username", autocapitalize: "none", spellcheck: "false", required: true });
+    document.title = "Sign in · Paseo Together";
+    const err = el("p", { class: "err", role: "alert" });
+    const u = el("input", { id: "u", name: "username", autocomplete: "username", autocapitalize: "none", autocorrect: "off", spellcheck: "false", required: true, autofocus: true });
     const p = el("input", { id: "p", name: "password", type: "password", autocomplete: "current-password", required: true });
-    const f = el("form", { onsubmit: run(err, async () => {
+    const f = el("form", { onsubmit: act(async () => {
       const r = await api("POST", "/login", { username: u.value, password: p.value });
-      p.value = ""; csrf = r.csrf; if (!location.pathname.startsWith("/_pt")) { location.reload(); return; } await boot();
-    }) },
+      p.value = ""; csrf = r.csrf; await wipeAppStorage();
+      if (!location.pathname.startsWith("/_pt")) { location.reload(); return; }
+      await boot();
+    }, err) },
       el("label", { for: "u" }, "Username"), u,
-      el("label", { for: "p" }, "Password"), p,
-      err, el("button", { class: "primary", type: "submit", style: "width:100%" }, "Sign in"));
-    app.replaceChildren(el("div", { class: "login" }, el("h1", {}, "Paseo Together"), el("p", { class: "muted" }, "Sign in to your projects."), f));
+      el("label", { for: "p" }, "Password"), p, err,
+      el("button", { class: "btn primary block", type: "submit" }, "Sign in"));
+    authShell(el("h1", {}, "Welcome back"), el("p", { class: "lead" }, "Sign in to your projects."), el("div", { class: "card" }, f),
+      el("p", { class: "foot-note" }, "Need an account? Ask your administrator."));
   }
 
-  function changePasswordView(forced) {
-    const err = errBox(); const ok = el("p", { class: "ok" });
-    const c = el("input", { type: "password", autocomplete: "current-password", required: true });
-    const n = el("input", { type: "password", autocomplete: "new-password", required: true, minlength: 12 });
-    return el("form", { class: forced ? "login" : "card", onsubmit: run(err, async () => {
-      const r = await api("POST", "/password", { current: c.value, next: n.value });
-      c.value = n.value = ""; ok.textContent = "Password changed. Other sessions signed out (" + r.revokedOtherSessions + ").";
-      if (forced) await boot();
-    }) },
-      forced ? el("h1", {}, "Choose a new password") : el("strong", {}, "Change password"),
-      forced ? el("p", { class: "muted" }, "Your administrator set a temporary password. Pick your own (12+ characters; a passphrase is fine).") : null,
-      el("label", {}, "Current password"), c, el("label", {}, "New password"), n, err, ok,
-      el("button", { class: "primary", type: "submit" }, "Change password"));
+  function forcedPasswordView() {
+    document.title = "Choose a password · Paseo Together";
+    const err = el("p", { class: "err", role: "alert" });
+    const c = el("input", { id: "cur", type: "password", autocomplete: "current-password", required: true });
+    const n = el("input", { id: "new", type: "password", autocomplete: "new-password", required: true, minlength: 12 });
+    authShell(el("h1", {}, "Choose your password"), el("p", { class: "lead" }, "Your administrator gave you a temporary password. Pick your own: 12+ characters, a passphrase is perfect."),
+      el("div", { class: "card" }, el("form", { onsubmit: act(async () => {
+        await api("POST", "/password", { current: c.value, next: n.value });
+        c.value = n.value = ""; await boot();
+      }, err),
+      },
+        el("label", { for: "cur" }, "Temporary password"), c, el("label", { for: "new" }, "New password"), n, err,
+        el("button", { class: "btn primary block", type: "submit" }, "Save and continue"))));
   }
 
-  async function membersDialog(space) {
-    const dlg = el("dialog");
-    const list = el("div"); const err = errBox();
+  // ---------- shell ----------
+  const NAV = [
+    ["projects", "Projects", "folder"],
+    ["devices", "Apps", "phone"],
+    ["github", "GitHub", "github"],
+    ["account", "Account", "user"],
+  ];
+  function route() {
+    const h = (location.hash || "").replace(/^#\/?/, "");
+    const [page, sub] = h.split("/");
+    const known = NAV.map((n) => n[0]).concat(me && me.user.role === "admin" ? ["admin"] : []);
+    return { page: known.includes(page) ? page : "projects", sub: sub || "" };
+  }
+  function shell(current, content) {
+    const items = NAV.slice();
+    if (me.user.role === "admin") items.push(["admin", "Admin", "shield"]);
+    const nav = el("nav", { class: "nav", "aria-label": "Sections" }, items.map(([key, label, ic]) =>
+      el("a", { href: "#/" + key, ...(key === current ? { "aria-current": "page" } : {}) }, icon(ic), el("span", {}, label))));
+    const side = el("aside", { class: "side" },
+      el("div", { class: "brand" }, el("span", { class: "mark" }, "P"), "Paseo Together"), nav,
+      el("div", { class: "me" }, el("span", { class: "avatar" }, initial(me.user.displayName || me.user.username)),
+        el("div", { class: "who" }, el("b", {}, me.user.displayName || me.user.username), el("span", { class: "muted small" }, "@" + me.user.username)),
+        el("button", { class: "btn ghost sm", onclick: act(signOut) }, "Sign out")));
+    root.replaceChildren(el("div", { class: "shell" }, side, el("main", { class: "main" },
+      el("div", { class: "mtop" }, el("div", { class: "brand" }, el("span", { class: "mark" }, "P"), "Paseo Together"), el("span", { class: "avatar" }, initial(me.user.displayName || me.user.username))),
+      el("div", { class: "page" }, content))));
+  }
+  async function signOut() { try { await api("POST", "/logout", {}); } catch { /* already out */ } await wipeAppStorage(); csrf = ""; me = null; handover = null; await boot(); }
+  const head = (title, sub, right) => el("div", { class: "page-head" }, el("div", {}, el("h1", {}, title), sub ? el("p", {}, sub) : null), right || null);
+
+  // ---------- projects ----------
+  function membersDialog(space) {
+    const dlg = el("dialog"); const list = el("div", { class: "card" }); const err = el("p", { class: "err", role: "alert" });
+    const close = () => { if (dlg.open) dlg.close(); dlg.remove(); };
     const reload = async () => {
       const { members } = await api("GET", "/spaces/" + space.id + "/members");
-      list.replaceChildren(...members.map((m) => el("div", { class: "row card" },
-        el("span", {}, m.displayName, " ", el("span", { class: "muted small" }, "@" + m.username), " ", el("span", { class: "badge" }, m.role)),
-        (space.role === "owner" || m.userId === me.user.id) ? el("button", { class: "danger", onclick: run(err, async () => {
-          if (!confirm(m.userId === me.user.id ? "Leave this space?" : "Remove " + m.username + "? They lose access immediately. Copies they already made cannot be recalled.")) return;
-          await api("DELETE", "/spaces/" + space.id + "/members/" + m.userId);
-          if (m.userId === me.user.id) { dlg.close(); await boot(); } else await reload();
-        }) }, m.userId === me.user.id ? "Leave" : "Remove") : null)));
+      list.replaceChildren(...members.map((m) => {
+        const self = m.userId === me.user.id;
+        return el("div", { class: "item" }, el("span", { class: "avatar" }, initial(m.displayName)),
+          el("div", { class: "grow" }, el("div", { class: "title" }, m.displayName, el("span", { class: "pill" + (m.role === "owner" ? " green" : "") }, m.role)), el("div", { class: "sub" }, "@" + m.username)),
+          (space.role === "owner" || self) ? el("button", { class: "btn danger sm", onclick: act(async () => {
+            const okk = await confirmAsk(self ? "Leave this space?" : "Remove @" + m.username + "?", self ? "You will lose access immediately." : "They lose access immediately. Copies they already made cannot be recalled.", self ? "Leave" : "Remove");
+            if (!okk) return;
+            await api("DELETE", "/spaces/" + space.id + "/members/" + m.userId);
+            if (self) { close(); await boot(); } else { await reload(); toast("Removed"); }
+          }, err) }, self ? "Leave" : "Remove") : null);
+      }));
     };
-    const who = el("input", { placeholder: "username", autocapitalize: "none", autocomplete: "off" });
-    const role = el("select", {}, el("option", { value: "editor" }, "Editor – can use everything in this space"), el("option", { value: "owner" }, "Owner – can also manage access"));
-    const add = el("form", { onsubmit: run(err, async () => {
-      if (!confirm("Share \"" + space.name + "\" with " + who.value + "?\n\nThey will be able to see and run commands against EVERYTHING in this space (all its projects, conversations, files and any credentials saved in it). Your personal space stays private.")) return;
-      await api("POST", "/spaces/" + space.id + "/members", { username: who.value, role: role.value }); who.value = ""; await reload();
-    }) }, el("label", {}, "Invite a user"), who, el("label", {}, "Role"), role, el("button", { class: "primary", type: "submit", style: "margin-top:8px" }, "Share"));
-    dlg.append(el("h1", {}, "Access: ", space.name), list, space.role === "owner" ? add : null, err, el("div", { class: "actions", style: "margin-top:12px" }, el("button", { onclick: () => { dlg.close(); dlg.remove(); } }, "Close")));
-    document.body.append(dlg); dlg.showModal(); await reload();
+    const who = el("input", { name: "username", placeholder: "username", autocapitalize: "none", autocomplete: "off", spellcheck: "false", required: true });
+    const role = el("select", { name: "role" }, el("option", { value: "editor" }, "Editor: can use everything in this space"), el("option", { value: "owner" }, "Owner: can also manage access"));
+    const add = el("form", { onsubmit: act(async () => {
+      const okk = await confirmAsk("Share \"" + space.name + "\" with @" + who.value + "?", "They will be able to see and run commands against EVERYTHING in this space: all its projects, conversations, files and any credentials saved in it. Your private space stays private.", "Share", false);
+      if (!okk) return;
+      await api("POST", "/spaces/" + space.id + "/members", { username: who.value, role: role.value }); who.value = ""; await reload(); toast("Shared");
+    }, err) }, el("label", {}, "Add someone"), who, el("label", {}, "Their role"), role, err, el("div", { class: "foot" }, el("button", { type: "submit", class: "btn primary" }, "Share")));
+    dlg.append(el("div", { class: "dlg" }, el("h3", {}, "Access: " + space.name), el("p", {}, "Everyone here can see and run everything in this space."), el("div", { class: "section" }, list),
+      space.role === "owner" ? add : null, el("div", { class: "foot" }, el("button", { class: "btn", onclick: close }, "Done"))));
+    dlg.addEventListener("cancel", (ev) => { ev.preventDefault(); close(); });
+    document.body.append(dlg); dlg.showModal(); reload().catch((e) => { err.textContent = e.message; });
   }
 
-  function spaceCard(s) {
-    const err = errBox();
-    const open = el("button", { class: "primary", disabled: !s.ready, onclick: run(err, async () => { await api("POST", "/spaces/open", { spaceId: s.id }); location.assign("/"); }) }, s.ready ? "Open" : "Preparing…");
-    return el("div", { class: "card" },
-      el("div", { class: "row" }, el("strong", {}, s.name), el("span", {}, el("span", { class: "badge" + (s.kind === "shared" ? " on" : "") }, s.kind === "shared" ? "Shared" : "Private"), " ", el("span", { class: "badge" }, s.role))),
-      el("div", { class: "muted small" }, s.kind === "personal" ? "Only you can access this space." : "Owner: @" + s.owner),
-      el("div", { class: "actions", style: "margin-top:8px" }, open,
-        s.kind === "shared" ? el("button", { onclick: () => membersDialog(s) }, "Manage access") : null,
-        s.kind === "shared" && s.role === "owner" ? el("button", { class: "danger", onclick: run(err, async () => { if (confirm("Archive \"" + s.name + "\"? Nobody will be able to open it. Data is kept on disk.")) { await api("POST", "/spaces/" + s.id + "/archive", {}); await boot(); } }) }, "Archive") : null),
-      err);
+  function spaceRow(s) {
+    const err = el("p", { class: "err", role: "alert" });
+    const priv = s.kind === "personal";
+    return el("div", { class: "item" }, el("span", { class: "avatar" }, initial(s.name)),
+      el("div", { class: "grow" },
+        el("div", { class: "title" }, s.name, el("span", { class: "pill" + (priv ? "" : " green") }, priv ? "Private" : "Shared"), priv ? null : el("span", { class: "pill" }, s.role)),
+        el("div", { class: "sub" }, priv ? "Only you can open this." : s.role === "owner" ? "You manage who has access." : "Owned by @" + s.owner), err),
+      el("div", { class: "acts" },
+        priv ? null : el("button", { class: "btn", onclick: () => membersDialog(s) }, "Manage access"),
+        !priv && s.role === "owner" ? el("button", { class: "btn danger", onclick: act(async () => {
+          if (!(await confirmAsk("Archive \"" + s.name + "\"?", "Nobody will be able to open it. The data is kept on disk.", "Archive"))) return;
+          await api("POST", "/spaces/" + s.id + "/archive", {}); await boot(); toast("Archived");
+        }, err) }, "Archive") : null,
+        el("button", { class: "btn primary", disabled: !s.ready, onclick: act(async () => { const switching = !s.active; await api("POST", "/spaces/open", { spaceId: s.id }); if (switching) await wipeAppStorage(); location.assign("/"); }, err) }, s.ready ? "Open" : "Preparing…")));
   }
 
-  function newSpaceForm() {
-    const err = errBox(); const name = el("input", { placeholder: "e.g. Sam & Jay", maxlength: 60, required: true });
-    return el("form", { class: "card", onsubmit: run(err, async () => { await api("POST", "/spaces", { name: name.value }); name.value = ""; await boot(); }) },
-      el("strong", {}, "New shared space"), el("p", { class: "muted small" }, "A shared space is a separate environment you can invite others into. Everyone in it can see and run everything in it, so keep personal credentials in your private space."),
-      name, err, el("button", { type: "submit", style: "margin-top:8px" }, "Create"));
+  function projectsPage() {
+    const mine = me.spaces.filter((s) => s.kind === "personal");
+    const shared = me.spaces.filter((s) => s.kind === "shared");
+    const newBtn = el("button", { class: "btn", onclick: () => ask({
+      title: "New shared space",
+      body: "A separate environment you can invite others into. Everyone in it can see and run everything in it, so keep personal credentials in your private space.",
+      ok: "Create",
+      fields: [{ name: "name", label: "Name", placeholder: "e.g. Sam & Jay", maxlength: 60 }],
+      run: async (v) => { await api("POST", "/spaces", { name: v.name }); },
+    }).then((v) => { if (v) { toast("Space created"); return boot(); } }) }, "New shared space");
+    if (me.spaces.some((s) => !s.ready)) pollTimer = setTimeout(() => refreshMe(), 3000);
+    return [head("Projects", "Open a space to work in Paseo.", newBtn),
+      el("div", { class: "section" }, el("h2", {}, "My projects"), el("div", { class: "card" }, mine.map(spaceRow))),
+      el("div", { class: "section" }, el("h2", {}, "Shared spaces"),
+        shared.length ? el("div", { class: "card" }, shared.map(spaceRow)) : el("div", { class: "card empty" }, "Nothing shared yet. Create a shared space to work with a friend."))];
   }
 
-  async function githubCard() {
-    const err = errBox(); const box = el("div", { class: "card" });
+  // ---------- apps & devices ----------
+  async function devicesPage() {
+    const { tokens } = await api("GET", "/app-tokens");
+    const err = el("p", { class: "err", role: "alert" });
+    const slot = el("div");
+    const secure = location.protocol === "https:";
+    const port = location.port || (secure ? "443" : "80");
+    const sel = el("select", { name: "space" }, ...me.spaces.map((s) => el("option", { value: s.id }, s.name + (s.kind === "shared" ? " (shared)" : " (private)"))));
+    const label = el("input", { name: "label", placeholder: "Name, e.g. Sam's iPhone", maxlength: 60, required: true });
+    const list = el("div", { class: "card" });
+    const renderList = (ts) => list.replaceChildren(...(ts.length ? ts.map((t) => el("div", { class: "item" },
+      el("div", { class: "grow" }, el("div", { class: "title" }, t.label), el("div", { class: "sub" }, t.spaceName + " · " + (t.lastUsedAt ? "last used " + ago(t.lastUsedAt) : "never used"))),
+      el("button", { class: "btn danger sm", onclick: act(async () => {
+        if (!(await confirmAsk("Revoke \"" + t.label + "\"?", "That device is signed out immediately.", "Revoke"))) return;
+        await api("DELETE", "/app-tokens/" + t.id); await refresh(); toast("Revoked");
+      }, err) }, "Revoke"))) : [el("div", { class: "empty" }, "No devices connected yet.")]));
+    const refresh = async () => { renderList((await api("GET", "/app-tokens")).tokens); slot.replaceChildren(); };
+    renderList(tokens);
+    const form = el("form", { onsubmit: act(async () => {
+      const r = await api("POST", "/app-tokens", { spaceId: Number(sel.value), label: label.value }); label.value = "";
+      const field = el("input", { readonly: true, value: r.token, "aria-label": "App password" });
+      slot.replaceChildren(el("div", { class: "callout" }, el("strong", {}, "Your new app password"), el("p", { class: "muted small" }, "Copy it now. It will not be shown again."),
+        el("div", { class: "copyrow" }, field, el("button", { type: "button", class: "btn", onclick: () => { field.select(); copy(r.token, "App password"); } }, "Copy"))));
+      renderList((await api("GET", "/app-tokens")).tokens);
+    }, err) }, el("label", {}, "Space it can open"), sel, el("label", {}, "Device name"), label, err, el("button", { class: "btn primary", type: "submit" }, "Create app password"));
+    return [head("Apps & devices", "Use the Paseo mobile and desktop apps, or app.paseo.sh, with your account."),
+      el("div", { class: "card pad" }, el("strong", {}, "Add this server to a Paseo app"),
+        el("ol", { class: "steps" }, el("li", {}, "In the Paseo app choose ", el("b", {}, "Add host → Direct connection"), "."),
+          el("li", {}, "Enter the details below."), el("li", {}, "Paste an app password (create one here) as the ", el("b", {}, "password"), ".")),
+        el("dl", { class: "kv" }, el("dt", {}, "Host"), el("dd", {}, location.hostname), el("dt", {}, "Port"), el("dd", {}, port), el("dt", {}, "TLS / secure"), el("dd", {}, secure ? "On" : "Off"))),
+      el("div", { class: "section" }, el("h2", {}, "New app password"), el("div", { class: "card pad" }, slot, form)),
+      el("div", { class: "section" }, el("h2", {}, "Connected devices"), list)];
+  }
+
+  // ---------- GitHub ----------
+  async function githubPage() {
+    const err = el("p", { class: "err", role: "alert" }); const body = el("div");
+    let poll = null;
     const render = async () => {
+      clearTimeout(poll);
       let st;
-      try { st = await api("GET", "/github"); } catch (e) { box.replaceChildren(el("strong", {}, "GitHub"), el("p", { class: "muted" }, e.message), err); return; }
-      const kids = [el("strong", {}, "Your GitHub account")];
-      if (st.connected) kids.push(el("p", {}, "Connected as ", el("strong", {}, "@" + st.login), ". Used only in your private space."), el("button", { class: "danger", onclick: run(err, async () => { await api("POST", "/github/logout", {}); await render(); }) }, "Disconnect"));
-      else if (st.pending) kids.push(el("p", {}, "Open ", el("a", { href: st.pending.url, target: "_blank", rel: "noopener noreferrer" }, "github.com/login/device"), " and enter this code:"), el("p", {}, el("strong", { style: "font-size:1.6rem;letter-spacing:.1em" }, st.pending.code)), el("div", { class: "actions" }, el("button", { onclick: run(err, async () => { await render(); }) }, "I've entered it – refresh"), el("button", { onclick: run(err, async () => { await api("POST", "/github/cancel", {}); await render(); }) }, "Cancel")));
-      else kids.push(el("p", { class: "muted" }, "Not connected. Connecting links only YOUR account; nobody else's login changes."), el("button", { class: "primary", onclick: run(err, async () => { await api("POST", "/github/login", {}); await render(); }) }, "Connect GitHub"));
-      const nm = el("input", { placeholder: "Git author name" }); const em = el("input", { placeholder: "Git author email", type: "email" });
-      kids.push(el("form", { onsubmit: run(err, async () => { await api("POST", "/github/identity", { name: nm.value, email: em.value }); alert("Saved."); }) }, el("label", {}, "Commit author (separate from sign-in)"), nm, em, el("button", { type: "submit", style: "margin-top:8px" }, "Save author")), err);
-      box.replaceChildren(...kids);
+      try { st = await api("GET", "/github"); } catch (e) { body.replaceChildren(el("div", { class: "card pad" }, el("p", { class: "muted" }, e.message))); return; }
+      const nm = el("input", { name: "name", placeholder: "Your name", autocomplete: "off" });
+      const em = el("input", { name: "email", placeholder: "you@example.com", type: "email", autocomplete: "off" });
+      let status;
+      if (st.connected) status = el("div", { class: "item" }, el("span", { class: "avatar" }, initial(st.login)), el("div", { class: "grow" }, el("div", { class: "title" }, "@" + st.login, el("span", { class: "pill green" }, "Connected")), el("div", { class: "sub" }, "Used only inside your private space.")),
+        el("button", { class: "btn danger", onclick: act(async () => { if (!(await confirmAsk("Disconnect GitHub?", "Your private space will no longer be able to push or pull.", "Disconnect"))) return; await api("POST", "/github/logout", {}); await render(); toast("Disconnected"); }, err) }, "Disconnect"));
+      else if (st.pending) {
+        status = el("div", { class: "pad" }, el("p", { class: "muted" }, "Open ", el("a", { href: st.pending.url, target: "_blank", rel: "noopener noreferrer" }, st.pending.url.replace(/^https?:\/\//, "")), " and enter this code:"),
+          el("div", { class: "code" }, st.pending.code), el("p", { class: "muted small" }, "Waiting for you to finish on GitHub…"),
+          el("div", { class: "foot-row" }, el("button", { class: "btn", onclick: act(async () => { await api("POST", "/github/cancel", {}); await render(); }, err) }, "Cancel")));
+        poll = setTimeout(render, 4000);
+      } else status = el("div", { class: "item" }, el("div", { class: "grow" }, el("div", { class: "title" }, "Not connected"), el("div", { class: "sub" }, "Connecting links only YOUR account. Nobody else's sign-in changes.")),
+        el("button", { class: "btn primary", onclick: act(async () => { await api("POST", "/github/login", {}); await render(); }, err) }, "Connect GitHub"));
+      body.replaceChildren(el("div", { class: "card" }, status),
+        el("div", { class: "section" }, el("h2", {}, "Commit author"), el("form", { class: "card pad", onsubmit: act(async () => { await api("POST", "/github/identity", { name: nm.value, email: em.value }); toast("Saved"); }, err) },
+          el("p", { class: "muted small" }, "Used for commits you make. Separate from your GitHub sign-in."), el("label", {}, "Name"), nm, el("label", {}, "Email"), em, err, el("button", { class: "btn", type: "submit" }, "Save author"))));
     };
     await render();
-    return box;
+    return [head("GitHub", "Connect your own GitHub account to your private space."), body];
   }
 
-  async function appsCard() {
-    const err = errBox(); const box = el("div", { class: "card" });
-    const render = async (fresh) => {
-      const { tokens } = await api("GET", "/app-tokens");
-      const sel = el("select", {}, ...me.spaces.map((s) => el("option", { value: s.id }, s.name + (s.kind === "shared" ? " (shared)" : " (private)"))));
-      const label = el("input", { placeholder: "Name, e.g. Sam's iPhone", maxlength: 60, required: true });
-      const kids = [el("strong", {}, "Apps & devices"),
-        el("p", { class: "muted small" }, "Use the Paseo mobile/desktop app (or app.paseo.sh): add a host with this site's address, port 443 with TLS, and paste an app password as the host password. Each app password opens exactly one space, can be revoked any time, and is shown only once.")];
-      if (fresh) {
-        const box2 = el("input", { readonly: true, value: fresh.token, style: "font-family:monospace" });
-        kids.push(el("div", { class: "card" }, el("strong", {}, "Your new app password (copy it now – it will not be shown again)"), box2,
-          el("p", { class: "muted small" }, "Host: ", fresh.host, " · TLS on · port 443"),
-          el("button", { onclick: () => { box2.select(); if (navigator.clipboard) navigator.clipboard.writeText(fresh.token); } }, "Copy")));
-      }
-      kids.push(el("form", { onsubmit: run(err, async () => { const r = await api("POST", "/app-tokens", { spaceId: Number(sel.value), label: label.value }); label.value = ""; await render(r); }) },
-        el("label", {}, "Space"), sel, el("label", {}, "Device name"), label, el("button", { class: "primary", type: "submit", style: "margin-top:8px" }, "Create app password")));
-      for (const t of tokens) kids.push(el("div", { class: "row card" }, el("span", {}, el("strong", {}, t.label), " ", el("span", { class: "muted small" }, "→ " + t.spaceName + (t.lastUsedAt ? " · last used " + new Date(t.lastUsedAt).toLocaleDateString() : " · never used"))),
-        el("button", { class: "danger", onclick: run(err, async () => { if (confirm("Revoke \"" + t.label + "\"? That device is signed out immediately.")) { await api("DELETE", "/app-tokens/" + t.id); await render(); } }) }, "Revoke")));
-      kids.push(err);
-      box.replaceChildren(...kids);
-    };
-    await render();
-    return box;
+  // ---------- account ----------
+  async function accountPage() {
+    const err = el("p", { class: "err", role: "alert" }); const err2 = el("p", { class: "err", role: "alert" });
+    const { sessions } = await api("GET", "/sessions");
+    const c = el("input", { name: "current", type: "password", autocomplete: "current-password", required: true });
+    const n = el("input", { name: "next", type: "password", autocomplete: "new-password", required: true, minlength: 12 });
+    const sessList = el("div", { class: "card" }, sessions.map((s) => el("div", { class: "item" },
+      el("div", { class: "grow" }, el("div", { class: "title" }, deviceName(s.userAgent), s.current ? el("span", { class: "pill green" }, "This device") : null), el("div", { class: "sub" }, "Last active " + ago(s.lastSeenAt))))));
+    return [head("Account", "@" + me.user.username + (me.user.role === "admin" ? " · administrator" : "")),
+      el("div", { class: "section" }, el("h2", {}, "Password"), el("form", { class: "card pad", onsubmit: act(async () => {
+        const r = await api("POST", "/password", { current: c.value, next: n.value }); c.value = n.value = "";
+        toast("Password changed" + (r.revokedOtherSessions ? ". Signed out of " + r.revokedOtherSessions + " other device(s)" : ""));
+      }, err) }, el("label", {}, "Current password"), c, el("label", {}, "New password"), n, el("p", { class: "field-hint" }, "12 or more characters. A passphrase is fine."), err, el("button", { class: "btn primary", type: "submit" }, "Change password"))),
+      el("div", { class: "section" }, el("h2", {}, "Signed-in devices"), sessList,
+        el("div", { class: "section" }, err2, el("button", { class: "btn", onclick: act(async () => {
+          if (!(await confirmAsk("Sign out other devices?", "Every other browser signed in to your account will be signed out.", "Sign out others"))) return;
+          const r = await api("POST", "/sessions/revoke-others", {}); toast("Signed out of " + r.revoked + " other session(s)"); await boot();
+        }, err2) }, "Sign out other devices"))),
+      el("div", { class: "section" }, el("button", { class: "btn", onclick: act(signOut) }, "Sign out"))];
+  }
+  function deviceName(ua) {
+    ua = ua || "";
+    const os = /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Mac OS X/.test(ua) ? "macOS" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "Unknown device";
+    const br = /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "Browser";
+    return br + " on " + os;
   }
 
-  async function adminView() {
-    const err = errBox(); const box = el("div");
+  // ---------- admin ----------
+  const ACTION_LABELS = {
+    "login.ok": "signed in", "login.failed": "failed sign-in", "login.rate_limited": "was rate-limited", logout: "signed out", "password.changed": "changed their password",
+    "user.created": "created account", "user.promoted": "made administrator", "user.demoted": "made member", "user.disable": "disabled account", "user.enable": "enabled account",
+    "user.reset-password": "reset password for", "user.revoke-sessions": "signed out everywhere", "space.created": "created space", "space.archived": "archived space",
+    "space.member_added": "shared a space with", "space.member_removed": "removed from a space", "apptoken.created": "created an app password", "apptoken.revoked": "revoked an app password",
+    "github.login.start": "started GitHub sign-in", "github.logout": "disconnected GitHub", "github.identity": "set commit author", "sessions.revoke_others": "signed out other devices",
+  };
+  function randomPassphrase() {
+    const a = new Uint8Array(12); crypto.getRandomValues(a);
+    const abc = "abcdefghjkmnpqrstuvwxyz23456789";
+    const s = Array.from(a, (b) => abc[b % abc.length]).join("");
+    return s.slice(0, 4) + "-" + s.slice(4, 8) + "-" + s.slice(8, 12) + "-" + (Math.floor(Math.random() * 9000) + 1000);
+  }
+  async function adminUsers(content) {
     const { users } = await api("GET", "/admin/users");
-    const un = el("input", { placeholder: "username", autocapitalize: "none", autocomplete: "off" });
-    const pw = el("input", { type: "text", placeholder: "temporary password (12+ chars)", autocomplete: "off" });
-    const roleSel = el("select", {}, el("option", { value: "member" }, "Member"), el("option", { value: "admin" }, "Administrator"));
-    const create = el("form", { class: "card", onsubmit: run(err, async () => { await api("POST", "/admin/users", { username: un.value, password: pw.value, role: roleSel.value }); await boot(); }) },
-      el("strong", {}, "Add a user"), un, pw, roleSel, err, el("button", { class: "primary", type: "submit", style: "margin-top:8px" }, "Create user"));
-    box.append(create, ...users.map((u) => el("div", { class: "card row" },
-      el("span", {}, "@" + u.username, " ", el("span", { class: "badge" }, u.role), u.disabled ? el("span", { class: "badge" }, "disabled") : null),
-      el("span", { class: "actions" },
-        el("button", { onclick: run(err, async () => { const t = prompt("New temporary password for " + u.username + " (12+ chars):"); if (t) { await api("POST", "/admin/users/" + u.id + "/reset-password", { password: t }); alert("Done. They must choose a new password at next sign-in."); } }) }, "Reset password"),
-        el("button", { class: u.disabled ? "" : "danger", onclick: run(err, async () => { await api("POST", "/admin/users/" + u.id + (u.disabled ? "/enable" : "/disable"), {}); await boot(); }) }, u.disabled ? "Enable" : "Disable")))));
-    return box;
+    const addBtn = el("button", { class: "btn primary", onclick: () => addUserDialog() }, "Add user");
+    const admins = users.filter((u) => u.role === "admin" && !u.disabled).length;
+    const rows = users.map((u) => {
+      const self = u.id === me.user.id; const err = el("p", { class: "err", role: "alert" });
+      const btns = [];
+      btns.push(el("button", { class: "btn sm", onclick: act(async () => {
+        const to = u.role === "admin" ? "member" : "admin";
+        if (!(await confirmAsk(to === "admin" ? "Make @" + u.username + " an administrator?" : "Make @" + u.username + " a regular member?", to === "admin" ? "Administrators can add and disable accounts, reset passwords and see account activity. They still cannot open anyone's projects." : "They lose the ability to manage accounts immediately.", to === "admin" ? "Make administrator" : "Make member", to !== "admin"))) return;
+        await api("POST", "/admin/users/" + u.id + "/role", { role: to }); toast("Updated"); await boot();
+      }, err) }, u.role === "admin" ? "Make member" : "Make admin"));
+      btns.push(el("button", { class: "btn sm", onclick: () => ask({
+        title: "Reset password for @" + u.username, body: "They are signed out everywhere and must choose a new password at next sign-in.", ok: "Reset password",
+        fields: [{ name: "password", label: "Temporary password", value: randomPassphrase(), minlength: 12, hint: "12+ characters. You will need to pass it to them yourself." }],
+        run: (v) => api("POST", "/admin/users/" + u.id + "/reset-password", { password: v.password }),
+      }).then((v) => { if (v) { handover = { title: "Password reset", username: u.username, password: v.password }; toast("Password reset"); return render(); } }) }, "Reset password"));
+      if (u.openSessions) btns.push(el("button", { class: "btn sm", onclick: act(async () => {
+        if (!(await confirmAsk("Sign @" + u.username + " out everywhere?", "All their browsers and app passwords stop working immediately.", "Sign out"))) return;
+        await api("POST", "/admin/users/" + u.id + "/revoke-sessions", {}); toast("Signed out"); await boot();
+      }, err) }, "Sign out everywhere"));
+      if (!self) btns.push(el("button", { class: "btn sm" + (u.disabled ? "" : " danger"), onclick: act(async () => {
+        if (!u.disabled && !(await confirmAsk("Disable @" + u.username + "?", "They are signed out immediately and cannot sign in. Their data is kept.", "Disable"))) return;
+        await api("POST", "/admin/users/" + u.id + (u.disabled ? "/enable" : "/disable"), {}); toast(u.disabled ? "Enabled" : "Disabled"); await boot();
+      }, err) }, u.disabled ? "Enable" : "Disable"));
+      return el("div", { class: "item" }, el("span", { class: "avatar" }, initial(u.displayName)),
+        el("div", { class: "grow" },
+          el("div", { class: "title" }, u.displayName, self ? el("span", { class: "pill" }, "You") : null, el("span", { class: "pill" + (u.role === "admin" ? " green" : "") }, u.role === "admin" ? "Administrator" : "Member"),
+            u.disabled ? el("span", { class: "pill red" }, "Disabled") : null, u.mustChangePassword ? el("span", { class: "pill amber" }, "Temporary password") : null),
+          el("div", { class: "sub" }, "@" + u.username + " · " + (u.openSessions ? "signed in" : u.lastSeenAt ? "last seen " + ago(u.lastSeenAt) : "never signed in")), err),
+        el("div", { class: "acts" }, btns));
+    });
+    content.push(head("Admin", admins + " active administrator" + (admins === 1 ? "" : "s") + " · " + users.length + " account" + (users.length === 1 ? "" : "s"), addBtn), handoverCard(), el("div", { class: "card" }, rows),
+      el("p", { class: "field-hint" }, "Administrators manage accounts only. Nobody, including administrators, can open another person's private projects."));
+  }
+  function handoverCard() {
+    if (!handover) return null;
+    const h = handover;
+    const f = el("input", { readonly: true, value: h.password, "aria-label": "Temporary password" });
+    return el("div", { class: "callout" }, el("strong", {}, h.title + " for @" + h.username),
+      el("p", { class: "muted small" }, "Give them this temporary password. They choose their own when they first sign in. It will not be shown again once you leave this page."),
+      el("div", { class: "copyrow" }, f, el("button", { class: "btn", onclick: () => { f.select(); copy(h.password, "Password"); } }, "Copy"), el("button", { class: "btn ghost", onclick: () => { handover = null; render(); } }, "Dismiss")));
+  }
+  function addUserDialog() {
+    ask({
+      title: "Add a user", body: "They get their own private space, GitHub and projects.", ok: "Create user",
+      fields: [
+        { name: "username", label: "Username", placeholder: "e.g. jay", hint: "3-24 characters: lowercase letters, digits, - or _." },
+        { name: "displayName", label: "Display name (optional)", required: false, placeholder: "Jay" },
+        { name: "password", label: "Temporary password", value: randomPassphrase(), minlength: 12 },
+        { name: "role", label: "Role", type: "select", options: [["member", "Member"], ["admin", "Administrator"]] },
+      ],
+      run: (v) => api("POST", "/admin/users", { username: v.username.trim().toLowerCase(), displayName: v.displayName.trim() || undefined, password: v.password, role: v.role }),
+    }).then((v) => { if (v) { handover = { title: "Account created", username: v.username.trim().toLowerCase(), password: v.password }; toast("User created"); return render(); } });
+  }
+  async function adminActivity(content) {
+    const { events } = await api("GET", "/admin/audit");
+    content.push(head("Admin", "Recent account activity"), el("div", { class: "card log" }, events.length ? events.map((e) => el("div", { class: "item" },
+      el("div", { class: "grow" }, el("b", {}, e.actor ? "@" + e.actor : "Someone"), " " + (ACTION_LABELS[e.action] || e.action), e.target ? el("span", { class: "muted" }, " " + e.target) : null, e.ip ? el("span", { class: "faint" }, " · " + e.ip) : null),
+      el("time", { title: new Date(e.at).toLocaleString() }, ago(e.at)))) : [el("div", { class: "empty" }, "Nothing yet.")]));
+  }
+  async function adminPage(sub) {
+    const content = [];
+    const tabs = el("div", { class: "tabs" }, el("a", { href: "#/admin", ...(sub !== "activity" ? { "aria-current": "page" } : {}) }, "People"), el("a", { href: "#/admin/activity", ...(sub === "activity" ? { "aria-current": "page" } : {}) }, "Activity"));
+    if (sub === "activity") await adminActivity(content); else await adminUsers(content);
+    return [content[0], tabs, ...content.slice(1)];
   }
 
-  async function mainView() {
-    const err = errBox();
-    const sections = [
-      el("header", {}, el("h1", {}, "Paseo Together"), el("span", { class: "actions" }, el("span", { class: "muted" }, "@" + me.user.username), el("button", { onclick: run(err, async () => { await api("POST", "/logout", {}); csrf = ""; await boot(); }) }, "Sign out"))),
-      err,
-      el("h2", {}, "My projects"), ...me.spaces.filter((s) => s.kind === "personal").map(spaceCard),
-      el("h2", {}, "Shared with me"), ...(me.spaces.filter((s) => s.kind === "shared").map(spaceCard)),
-      newSpaceForm(),
-      el("h2", {}, "Apps & devices"), await appsCard(),
-      el("h2", {}, "GitHub"), await githubCard(),
-      el("h2", {}, "Account"), changePasswordView(false),
-      el("div", { class: "actions" }, el("button", { onclick: run(err, async () => { const r = await api("POST", "/sessions/revoke-others", {}); alert("Signed out of " + r.revoked + " other session(s)."); }) }, "Sign out other devices")),
-    ];
-    if (me.user.role === "admin") sections.push(el("h2", {}, "Administration"), await adminView());
-    app.replaceChildren(...sections);
+  // ---------- render loop ----------
+  async function refreshMe() {
+    try { me = await api("GET", "/me"); csrf = me.csrf; } catch (e) { if (e.status === 401) { await boot(); } return; }
+    if (route().page === "projects") await render();
+  }
+  async function render() {
+    clearTimeout(pollTimer);
+    const my = ++renderToken;
+    const r = route();
+    const titles = { projects: "Projects", devices: "Apps & devices", github: "GitHub", account: "Account", admin: "Admin" };
+    document.title = titles[r.page] + " · Paseo Together";
+    let content;
+    try {
+      content = r.page === "devices" ? await devicesPage() : r.page === "github" ? await githubPage() : r.page === "account" ? await accountPage() : r.page === "admin" ? await adminPage(r.sub) : projectsPage();
+    } catch (e) {
+      if (e.status === 401) { await boot(); return; }
+      content = [head(titles[r.page]), el("div", { class: "card empty" }, e.message)];
+    }
+    if (my !== renderToken) return; // a newer render started while this one was loading
+    shell(r.page, content);
+    const key = r.page + "/" + r.sub;
+    if (key !== lastRoute) { lastRoute = key; window.scrollTo(0, 0); }
   }
 
   async function boot() {
-    try {
-      me = await api("GET", "/me");
-      csrf = me.csrf;
-    } catch (e) {
+    clearTimeout(pollTimer);
+    try { me = await api("GET", "/me"); csrf = me.csrf; }
+    catch (e) {
+      me = null;
       if (e.status === 401) return loginView();
-      app.replaceChildren(el("p", { class: "err" }, e.message)); return;
+      root.replaceChildren(el("div", { class: "auth" }, el("div", { class: "auth-card" }, el("div", { class: "card pad" }, el("p", { class: "err" }, e.message)))));
+      return;
     }
-    if (me.mustChangePassword) return app.replaceChildren(changePasswordView(true));
-    await mainView();
+    if (me.mustChangePassword) return forcedPasswordView();
+    await render();
   }
+  window.addEventListener("hashchange", () => { handover = null; if (me && !me.mustChangePassword) render(); });
   boot();
 })();

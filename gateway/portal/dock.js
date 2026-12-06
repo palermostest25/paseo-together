@@ -1,20 +1,23 @@
 "use strict";
-// Injected into the Paseo web UI for signed-in browser sessions: a small, unobtrusive link back to the portal
-// (spaces, sharing, apps & devices, GitHub, account). Contains no data and no credentials.
+// Injected into the Paseo web UI for signed-in browser sessions: a slim edge tab that links back to the portal
+// (projects, sharing, apps & devices, GitHub, account). Contains no data and no credentials.
+// Styled through the CSSOM, which the page's CSP allows.
 (() => {
   if (window.__ptDock) return;
   window.__ptDock = true;
   const a = document.createElement("a");
   a.href = "/_pt/";
-  a.textContent = "\u21C4";
-  a.title = "Paseo Together: spaces, sharing, apps & account";
-  a.setAttribute("aria-label", "Paseo Together: spaces, sharing, apps and account");
+  a.textContent = "P";
+  a.title = "Paseo Together: projects, sharing, apps & account";
+  a.setAttribute("aria-label", "Paseo Together: projects, sharing, apps and account");
   Object.assign(a.style, {
-    position: "fixed", right: "8px", bottom: "calc(8px + env(safe-area-inset-bottom, 0px))", zIndex: "2147483000",
-    width: "30px", height: "30px", borderRadius: "15px", display: "flex", alignItems: "center", justifyContent: "center",
-    background: "rgba(40,40,48,.55)", color: "#fff", font: "600 15px system-ui,sans-serif", textDecoration: "none", opacity: ".4", transition: "opacity .15s",
+    position: "fixed", right: "0", top: "38%", zIndex: "2147483000",
+    width: "22px", height: "44px", borderRadius: "10px 0 0 10px", display: "flex", alignItems: "center", justifyContent: "center",
+    background: "#20744A", color: "#fff", font: "700 13px ui-sans-serif,system-ui,-apple-system,sans-serif", textDecoration: "none",
+    boxShadow: "0 2px 10px rgba(0,0,0,.35)", opacity: ".5", transition: "opacity .15s, width .15s", paddingRight: "env(safe-area-inset-right, 0px)",
   });
-  a.addEventListener("mouseenter", () => (a.style.opacity = "1"));
-  a.addEventListener("mouseleave", () => (a.style.opacity = ".4"));
+  const on = () => { a.style.opacity = "1"; a.style.width = "28px"; };
+  const off = () => { a.style.opacity = ".5"; a.style.width = "22px"; };
+  a.addEventListener("mouseenter", on); a.addEventListener("mouseleave", off); a.addEventListener("focus", on); a.addEventListener("blur", off);
   (document.body || document.documentElement).appendChild(a);
 })();

@@ -9,6 +9,7 @@ import { createGateway, type Gateway } from "../src/server.ts";
 import { Store } from "../src/store.ts";
 import { openDb } from "../src/db.ts";
 import { hashPassword } from "../src/crypto.ts";
+import { hintFor, rewriteConnectionHint } from "../src/proxy.ts";
 
 // ---- fake backend daemons: record what they receive; echo over WS ----
 interface Seen { headers: http.IncomingHttpHeaders; url: string }
@@ -19,6 +20,7 @@ function fakeBackend(secret: string, label: string) {
     if (req.headers.authorization !== `Bearer ${secret}`) { res.writeHead(401); return void res.end("{}"); }
     res.setHeader("set-cookie", "leak=1");
     if (req.url === "/page") { res.writeHead(200, { "content-type": "text/html; charset=utf-8", etag: "W/\"x\"" }); return void res.end("<html><body><div id=root>"+label+"</div></body></html>"); }
+    if (req.url === "/app") { res.writeHead(200, { "content-type": "text/html; charset=utf-8" }); return void res.end('<html><head><script>window.__PASEO_INITIAL_DAEMON_CONNECTION__={"listen":"'+req.headers.host+'","useTls":false,"label":"x"}</script></head><body>app</body></html>'); }
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ backend: label }));
   });
@@ -342,6 +344,24 @@ test("app passwords: revoke / unshare / disable cut live streams and stop workin
   assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${t3.token}` } })).status, 401);
   await call("POST", `/_pt/api/admin/users/${ids.jay}/enable`, { cookie: sam.cookie, csrf: sam.csrf, body: {} });
   assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${t3.token}` } })).status, 401, "re-enabling the user does not resurrect revoked tokens");
+  // ---- two administrators: promote / demote with a last-admin guard; admins still get no access to others' spaces ----
+  const ria = store.createUser({ username: "ria", displayName: "Ria", passwordHash: await hashPassword(PW), role: "member", mustChangePassword: false, backendRef: "u-ria0000001" });
+  const jay2 = await login("ria", PW); assert.equal(jay2.r.status, 200);
+  assert.equal((await call("POST", `/_pt/api/admin/users/${ria.user.id}/role`, { cookie: jay2.cookie, csrf: jay2.csrf, body: { role: "admin" } })).status, 403, "a member cannot promote themselves");
+  assert.equal((await call("POST", `/_pt/api/admin/users/${ria.user.id}/role`, { cookie: sam.cookie, csrf: sam.csrf, body: { role: "wizard" } })).status, 400);
+  assert.equal((await call("POST", `/_pt/api/admin/users/${ids.sam}/role`, { cookie: sam.cookie, csrf: sam.csrf, body: { role: "member" } })).status, 409, "cannot demote the only administrator");
+  assert.equal((await call("POST", `/_pt/api/admin/users/${ria.user.id}/role`, { cookie: sam.cookie, csrf: sam.csrf, body: { role: "admin" } })).status, 200);
+  assert.equal((await call("GET", "/_pt/api/admin/users", { cookie: jay2.cookie })).status, 200, "the promoted admin can manage accounts immediately");
+  const usersList = (await call("GET", "/_pt/api/admin/users", { cookie: sam.cookie })).json.users as { username: string; role: string; openSessions: number; lastSeenAt: number | null }[];
+  assert.equal(usersList.filter((u) => u.role === "admin").length, 2); assert.ok(usersList.every((u) => "openSessions" in u && "lastSeenAt" in u));
+  assert.ok([403, 404].includes((await call("POST", "/_pt/api/spaces/open", { cookie: jay2.cookie, csrf: jay2.csrf, body: { spaceId: ids.samSpace } })).status), "being an admin does not open anyone else's space")
+  assert.equal((await call("POST", `/_pt/api/admin/users/${ids.sam}/role`, { cookie: jay2.cookie, csrf: jay2.csrf, body: { role: "member" } })).status, 200, "either admin can step the other down while one remains");
+  assert.equal((await call("POST", `/_pt/api/admin/users/${ria.user.id}/role`, { cookie: jay2.cookie, csrf: jay2.csrf, body: { role: "member" } })).status, 409, "...but the last one cannot demote themselves");
+  assert.equal((await call("GET", "/_pt/api/admin/users", { cookie: sam.cookie })).status, 403, "a demoted admin loses admin immediately");
+  await call("POST", `/_pt/api/admin/users/${ids.sam}/role`, { cookie: jay2.cookie, csrf: jay2.csrf, body: { role: "admin" } });
+  await call("POST", `/_pt/api/admin/users/${ria.user.id}/role`, { cookie: sam.cookie, csrf: sam.csrf, body: { role: "member" } });
+  const audit = (await call("GET", "/_pt/api/admin/audit", { cookie: sam.cookie })).json.events as { actor: string | null; action: string; target: string }[];
+  assert.ok(audit.some((e) => e.action === "user.promoted" && e.target === "ria" && e.actor === "sam"), "role changes are audited with the actor's username");
 });
 
 test("no /_pt needed: signed-out browsers get the sign-in page at /, signed-in browsers get the app plus a link back to the portal", async () => {
@@ -358,6 +378,11 @@ test("no /_pt needed: signed-out browsers get the sign-in page at /, signed-in b
   const tok = (await call("POST", "/_pt/api/app-tokens", { cookie: sam.cookie, csrf: sam.csrf, body: { spaceId: ids.samSpace, label: "dock" } })).json.token;
   const viaApp = await call("GET", "/page", { headers: { authorization: `Bearer ${tok}`, accept: "text/html" } });
   assert.ok(!viaApp.text.includes("dock.js"), "app-password callers get the untouched page");
+  // the stock UI must be told to connect to the address the browser used, never the private backend
+  const app = await call("GET", "/app", { cookie: sam.cookie, headers: { accept: "text/html" } });
+  const hm = /__PASEO_INITIAL_DAEMON_CONNECTION__=(\{[^<]*\})<\/script>/.exec(app.text);
+  assert.ok(hm, "hint present"); assert.equal(JSON.parse(hm![1]).listen, `127.0.0.1:${port}`); assert.equal(JSON.parse(hm![1]).useTls, false);
+  assert.equal(app.text.match(/__PASEO_INITIAL_DAEMON_CONNECTION__/g)!.length, 1, "exactly one hint");
   const dock = await call("GET", "/_pt/dock.js");
   assert.equal(dock.status, 200); assert.match(String(dock.headers["content-type"]), /javascript/); assert.ok(dock.text.includes('"/_pt/"'));
 });
@@ -389,4 +414,14 @@ test("app password guessing is rate limited per client IP (even a valid token is
   const rejected = await rawWs({ protocols: ["paseo.bearer.pt_guess_again"], hello: HELLO_PW });
   assert.equal(rejected.closeCode, 4401);
   assert.equal((await call("GET", "/api/status", { headers: { authorization: "Bearer pt_whatever" } })).status, 401);
+});
+
+test("connection hint: https only for the configured public hostname; default ports spelled out; markup-safe", () => {
+  assert.deepEqual(hintFor("https://paseo.denby.dev", "paseo.denby.dev"), { listen: "paseo.denby.dev:443", useTls: true });
+  assert.deepEqual(hintFor("https://paseo.denby.dev", "192.168.1.64:81"), { listen: "192.168.1.64:81", useTls: false }, "LAN address stays plain http");
+  assert.deepEqual(hintFor("http://127.0.0.1:18080", "127.0.0.1:18080"), { listen: "127.0.0.1:18080", useTls: false });
+  assert.deepEqual(hintFor("https://paseo.denby.dev", "PASEO.denby.dev"), { listen: "paseo.denby.dev:443", useTls: true });
+  const out = rewriteConnectionHint("<head></head>", { listen: "a</script><b>:1", useTls: false });
+  assert.ok(!out.includes("</script><b>"), "cannot break out of the script tag");
+  assert.equal(rewriteConnectionHint("<head><script>window.__PASEO_INITIAL_DAEMON_CONNECTION__={\"listen\":\"127.0.0.1:9\"}</script></head>", { listen: "x:1", useTls: true }).includes("127.0.0.1:9"), false);
 });

@@ -79,7 +79,9 @@ export class Store {
       .run(this.now(), actor, action, target, ip, detail ? JSON.stringify(detail) : null);
   }
   recentAudit(limit = 100): Row[] {
-    return this.db.prepare("SELECT at, actor_user_id AS actor, action, target, ip, detail FROM audit_events ORDER BY id DESC LIMIT ?").all(limit) as Row[];
+    return this.db
+      .prepare("SELECT a.at AS at, u.username AS actor, a.action AS action, a.target AS target, a.ip AS ip, a.detail AS detail FROM audit_events a LEFT JOIN users u ON u.id = a.actor_user_id ORDER BY a.id DESC LIMIT ?")
+      .all(limit) as Row[];
   }
 
   // ---- users ----
@@ -119,6 +121,16 @@ export class Store {
   }
   setDisabled(userId: number, disabled: boolean): void {
     this.db.prepare("UPDATE users SET disabled = ?, updated_at = ? WHERE id = ?").run(disabled ? 1 : 0, this.now(), userId);
+  }
+  setRole(userId: number, role: UserRole): void {
+    this.db.prepare("UPDATE users SET role = ?, updated_at = ? WHERE id = ?").run(role, this.now(), userId);
+  }
+  /** Per-user activity for the admin screen: last time any live session was used, and how many are open. */
+  userActivity(): Map<number, { lastSeenAt: number | null; openSessions: number }> {
+    const rows = this.db
+      .prepare("SELECT u.id AS id, MAX(s.last_seen_at) AS last, SUM(CASE WHEN s.revoked_at IS NULL AND s.expires_at > ? THEN 1 ELSE 0 END) AS open FROM users u LEFT JOIN sessions s ON s.user_id = u.id GROUP BY u.id")
+      .all(this.now()) as Row[];
+    return new Map(rows.map((r) => [r.id as number, { lastSeenAt: (r.last as number | null) ?? null, openSessions: Number(r.open ?? 0) }]));
   }
   adminCount(): number {
     return (this.db.prepare("SELECT COUNT(*) AS c FROM users WHERE role='admin' AND disabled=0").get() as { c: number }).c;

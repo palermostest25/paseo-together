@@ -1,68 +1,86 @@
 # Deployment (Debian LXC)
 
-The installer **never touches** the existing `paseo.service`, port 80, `/home/paseo/.paseo`, or Cloudflare settings. Paseo Together is staged on port **18080**.
+The installer **never touches** the existing `paseo.service`, its port, `/home/paseo/.paseo`, or any Cloudflare setting.
+Paseo Together runs beside it, by default on port **18080**, and you choose how to expose it.
 
-## 1. Install (root, staged)
+Everyday operations use one command: `sudo paseo-together <doctor | create-admin | set-role | reset-password | enable | list-users | config | backup | logs | version>`.
+
+## 1. Install or upgrade
+No GitHub login is needed (the repository is public):
 ```bash
-# from the GitHub release (private repo: download with your authenticated gh, no tokens in URLs)
-gh release download v0.1.0 -R palermostest25/paseo-together -p 'paseo-together-0.1.0.tgz' -p SHA256SUMS
+cd /tmp && V=0.2.0
+curl -fsSLO https://github.com/palermostest25/paseo-together/releases/download/v$V/paseo-together-$V.tgz
+curl -fsSLO https://github.com/palermostest25/paseo-together/releases/download/v$V/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzOf paseo-together-0.1.0.tgz package/scripts/install.sh > install.sh   # read it before running
-sudo bash install.sh --tarball paseo-together-0.1.0.tgz --sha256 "$(cut -d' ' -f1 SHA256SUMS)" --dry-run
-sudo bash install.sh --tarball paseo-together-0.1.0.tgz --sha256 "$(cut -d' ' -f1 SHA256SUMS)"
-sudoedit /etc/paseo-together/gateway.env        # set PT_PUBLIC_URL / PT_ALLOWED_HOSTS
+tar -xzOf paseo-together-$V.tgz package/scripts/install.sh > install.sh      # read it before running
+sudo bash install.sh --tarball paseo-together-$V.tgz --sha256 "$(cut -d' ' -f1 SHA256SUMS)"
 ```
+Upgrades are the same command (your `/etc/paseo-together/gateway.env`, users and data are kept; the gateway restarts, backends keep running).
 
-## 2. First administrator (terminal, once; no default password)
+## 2. First administrator
 ```bash
-sudo -u pt-gateway bash -c 'set -a; . /etc/paseo-together/gateway.env; set +a; exec node --disable-warning=ExperimentalWarning /opt/paseo-together/current/gateway/dist/cli.js create-admin sam'
-sudo systemctl start paseo-together-gateway
+sudo paseo-together create-admin sam          # asks for a password; there is no default
+sudo paseo-together doctor                    # green ticks everywhere = healthy
 ```
-Open `http://<lxc-ip>:18080/_pt/`, sign in. **Administration → Add a user** creates your friend with a temporary password; they must choose their own at first sign-in.
-Each new user gets a personal backend (provisioned within seconds; "Preparing…" turns into "Open").
+Add your friend in the portal: **Admin → Add user**. A strong temporary password is suggested; hand it to them once; they choose their own at first sign-in.
+Each new user gets a private Paseo environment within seconds ("Preparing…" turns into "Open"). Promote a second administrator with **Admin → Make admin**
+(or `sudo paseo-together set-role jay admin`). Administrators manage accounts only; nobody can open another person's private projects.
 
-## 3. Verify before cutover (checklist — these are the tests not run in CI)
-1. `systemctl list-units 'paseo-together-backend@*'` shows one unit per user; `ps -o user= -C node` shows distinct `pt-u-…` users.
-2. As Sam's backend user, confirm you cannot read Jay's data: `sudo -u pt-u-<sam> cat /var/lib/paseo-together/backends/u-<jay>/home/.paseo/config.json` → *Permission denied*; same for `/var/lib/paseo-together/secrets/u-<jay>/daemon-secret`.
-3. `curl -s localhost:<backend port>/api/status` → 401 (the secret is required). `ls -l /var/lib/paseo-together/secrets/u-*/daemon-secret` must show `-rw-r----- pt-u-… pt-gateway` (gateway can read it; nobody else can).
-4. Sign in on two browsers/phones as two users; confirm each sees only their own space; share a shared space and unshare it while the other user has Paseo open → their page disconnects.
-5. Each user: portal → **Connect GitHub**, complete the code flow, then `git clone/push` a throwaway repo from a terminal in their own space and confirm authorship/credentials.
-6. `sudo reboot`; confirm everything returns (`scripts/healthcheck.sh`). In-flight agent turns are interrupted by a restart; sessions and history persist on disk.
+## 3. Put it on the internet (Cloudflare Tunnel)
+Point a tunnel hostname (e.g. `paseo.denby.dev`) at the gateway: `http://<this-host-ip>:81` in the example below. Then tell the gateway what its public address is:
 
-Provider logins (Claude Code, Codex, OpenCode) are per backend: open a terminal inside your space in Paseo and run the provider's own login (`claude`, `codex login`, …). Credentials land in *your* backend home only.
-
-## 4. Make the gateway the main thing: port 80 (and old Paseo on 18080)
-Target layout: **gateway on `127.0.0.1:80`** (Cloudflare Tunnel origin stays `http://localhost:80`, so nothing changes in Cloudflare) and your original Paseo on **`0.0.0.0:18080`** (LAN, same password as before). Signed-out visitors to `https://paseo.denby.dev/` see the sign-in page directly; no `/_pt` needed. Inside the Paseo UI a small round link (bottom-right) returns to the portal.
-
-Do this only after the gateway answers on its current port (`curl -sS http://127.0.0.1:18080/_pt/readyz` -> `{"ok":true}`).
-**Restarting the old Paseo stops every agent/session running inside it** (including any chat that is itself running in that Paseo) - do it when that is fine.
+**Tunnel (`cloudflared`) on the SAME machine** (gateway stays private on loopback):
 ```bash
-# 1. move the OLD Paseo to 18080
+sudo paseo-together config set PT_PUBLIC_URL=https://paseo.denby.dev PT_ALLOWED_HOSTS=paseo.denby.dev PT_LISTEN=127.0.0.1:18080 PT_TRUST_LOOPBACK_PROXY=1
+# tunnel service URL: http://localhost:18080
+```
+**Tunnel on ANOTHER machine** (e.g. a LAN box): the gateway must listen on the LAN, and should trust that machine to report real client IPs:
+```bash
+sudo paseo-together config set PT_PUBLIC_URL=https://paseo.denby.dev PT_ALLOWED_HOSTS=paseo.denby.dev PT_LISTEN=0.0.0.0:81 PT_TRUSTED_PROXIES=<tunnel-machine-LAN-IP> PT_COOKIE_SECURE=
+# tunnel service URL: http://<this-host-LAN-IP>:81
+```
+Keep this host's firewall closed to the internet so only your tunnel can reach port 81. (`PT_COOKIE_SECURE=` empty means "derive from the https address": sign-in cookies are Secure.
+Setting `PT_COOKIE_SECURE=0` is only for plain-http LAN testing; `doctor` warns about it.) To use a different port, change `PT_LISTEN` and the tunnel URL together.
+
+Sign-in works at `https://paseo.denby.dev/` directly: no `/_pt` hop. After signing in you land in the normal Paseo UI; a small green **P** tab on the right edge opens the portal
+(projects, sharing, apps & devices, GitHub, account, admin). The portal is also at `/_pt/`.
+
+## 4. Phones, tablets, desktop apps, app.paseo.sh
+* **Browser (phone/desktop):** open the address, sign in. "Add to Home Screen" gives an app-like icon.
+* **Paseo mobile/desktop apps and app.paseo.sh:** portal → **Apps** → name the device, pick a space, **Create app password** (shown once). In the app: *Add host → Direct connection* → host `paseo.denby.dev`, port `443`, TLS on, password = the app password.
+  One app password opens exactly one space; make another for a shared space. Revoke any time (the device is cut off immediately). Hosts added earlier with the old shared Paseo password must be removed and re-added.
+
+## 5. Verify on the real host (things only the root install can prove)
+1. `sudo paseo-together doctor` passes (it checks service state, health, secret-file permissions `640 <user>:pt-gateway`, the old `paseo.service`).
+2. OS isolation: `sudo -u pt-u-<sam> cat /var/lib/paseo-together/backends/u-<jay>/home/.paseo/config.json` → *Permission denied*; same for `/var/lib/paseo-together/secrets/u-<jay>/daemon-secret`.
+3. Two phones/browsers, two users: each sees only their own projects. Share a space and unshare it while the other person has it open → their page disconnects.
+4. Each user: portal → **GitHub** → connect, then `git clone/push` a throwaway repo from a Paseo terminal in their own space.
+5. `sudo reboot`; afterwards `sudo paseo-together doctor` is green again. (Running agent turns are interrupted by a restart; sessions and history persist.)
+
+Provider logins (Claude Code, Codex, …) are per user: open a Paseo terminal in your space and run the provider's own login. Credentials land in *your* environment only.
+
+## 6. Optional: make the gateway the main thing on port 80
+Move your original Paseo off port 80 and give port 80 to the gateway. **Restarting the old Paseo stops every agent session running inside it (including a chat running in that Paseo).**
+```bash
 cp /home/paseo/.paseo/config.json /home/paseo/.paseo/config.json.bak-before-together
-sed -i 's|"listen": "0.0.0.0:80"|"listen": "0.0.0.0:18080"|' /home/paseo/.paseo/config.json
-grep '"listen"' /home/paseo/.paseo/config.json
-systemctl restart paseo.service
-# 2. move the GATEWAY to 80 (the unit already grants CAP_NET_BIND_SERVICE)
-sed -i 's|^PT_LISTEN=.*|PT_LISTEN=127.0.0.1:80|' /etc/paseo-together/gateway.env
-systemctl restart paseo-together-gateway
+sed -i 's|"listen": "0.0.0.0:80"|"listen": "0.0.0.0:18080"|' /home/paseo/.paseo/config.json && systemctl restart paseo.service
+sudo paseo-together config set PT_LISTEN=0.0.0.0:80        # the unit may bind low ports (CAP_NET_BIND_SERVICE only)
 sleep 3; curl -sS http://127.0.0.1:80/_pt/readyz
 ```
-To test that the gateway can bind a low port WITHOUT touching the old Paseo, first set `PT_LISTEN=127.0.0.1:81`, restart it, `sleep 3`, and `curl -sS http://127.0.0.1:81/_pt/readyz`.
-Rollback: restore `config.json.bak-before-together`, set `PT_LISTEN=127.0.0.1:18080`, restart both services.
-The gateway deliberately stays on loopback: it serves sign-in cookies marked Secure, which only work over the HTTPS hostname.
+Rollback: restore `config.json.bak-before-together`, `sudo paseo-together config set PT_LISTEN=0.0.0.0:81`, restart both services.
 
-## 5. Phone, apps, app.paseo.sh
-* **Browser (phone/desktop):** open `https://paseo.denby.dev/`, sign in. Add to home screen for an app-like PWA.
-* **Paseo mobile/desktop apps and app.paseo.sh:** in the portal (round link in the Paseo UI, or `/_pt/`) open **Apps & devices**, pick a space, name the device, **Create app password** (shown once). In the Paseo app: *Add host* -> `paseo.denby.dev`, port `443`, TLS on, password = the app password. For a second space (e.g. a shared one) create another app password and add it as a second host. Hosts you added earlier with the old Paseo password must be removed and re-added.
-
-## 6. Operate
+## 7. Operate
 | Task | Command |
 |---|---|
-| Status / health | `scripts/healthcheck.sh` · `systemctl status paseo-together-gateway` |
-| Logs | `journalctl -u paseo-together-gateway -f` · `journalctl -u 'paseo-together-backend@*' -f` |
-| Backup (gateway DB + registry) | `sudo scripts/backup.sh /var/backups/paseo-together` |
-| Full backup | Proxmox `vzdump` of the container (**backend homes hold credentials**: encrypt and restrict) |
-| Reset a password | `ptctl reset-password <user>` (revokes all sessions) or admin UI |
-| Upgrade | install the new tarball with `install.sh` (switches `current` atomically; take `backup.sh` first) |
-| Rollback | `sudo scripts/rollback.sh <old-version> [/var/backups/…/gateway-<stamp>.db]` |
-| Remove a user's access | admin UI → Disable (sessions revoked, streams closed). Data stays on disk. |
+| Health of everything | `sudo paseo-together doctor` |
+| Settings | `sudo paseo-together config` / `config set KEY=VALUE` (restarts the gateway; previous file kept as `.bak`) |
+| Lost admin access | `sudo paseo-together set-role <user> admin` · `reset-password <user>` · `enable <user>` |
+| Logs | `sudo paseo-together logs [gateway\|backends\|provision]` |
+| Backup (gateway DB + registry) | `sudo paseo-together backup /var/backups/paseo-together` |
+| Full backup | Proxmox `vzdump` of the container (**user homes hold credentials**: encrypt and restrict) |
+| Upgrade | re-run step 1 with the new version (take a backup first) |
+| Rollback | `sudo /opt/paseo-together/current/scripts/rollback.sh <old-version> [/var/backups/…/gateway-<stamp>.db]` |
+| Remove someone's access | Admin → Disable (sessions and app passwords revoked, streams closed; data stays on disk) |
+
+Settings reference (`/etc/paseo-together/gateway.env`): `PT_PUBLIC_URL`, `PT_ALLOWED_HOSTS` (comma list of hostnames), `PT_LISTEN` (`host:port`),
+`PT_COOKIE_SECURE` (`0`/`1`; empty = derive), `PT_TRUST_LOOPBACK_PROXY` (`1` if cloudflared is on this host), `PT_TRUSTED_PROXIES` (comma list of proxy IPs), plus storage paths.

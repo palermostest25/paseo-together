@@ -1,6 +1,6 @@
 {
   "name": "paseo-together",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "private": true,
   "description": "Multi-user gateway and isolated-daemon workers for self-hosted Paseo",
   "license": "Apache-2.0",
@@ -17,6 +17,7 @@
     "typecheck": "npm run typecheck -w gateway && npm run typecheck -w worker",
     "test": "npm run test -w gateway && npm run test -w worker",
     "test:integration": "node --test --experimental-strip-types --no-warnings tests/integration/*.test.ts tests/ui/*.test.ts",
+    "test:e2e": "node --test --experimental-strip-types --no-warnings tests/e2e/*.test.ts",
     "test:all": "npm run typecheck && npm test && npm run test:integration"
   },
   "devDependencies": {
