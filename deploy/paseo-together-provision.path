@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for Paseo Together backend provisioning requests
+
+[Path]
+PathChanged=/var/lib/paseo-together/provision-queue
+Unit=paseo-together-provision.service
+
+[Install]
+WantedBy=multi-user.target

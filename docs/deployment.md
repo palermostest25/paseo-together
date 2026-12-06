@@ -1,0 +1,50 @@
+# Deployment (Debian LXC)
+
+The installer **never touches** the existing `paseo.service`, port 80, `/home/paseo/.paseo`, or Cloudflare settings. Paseo Together is staged on port **18080**.
+
+## 1. Install (root, staged)
+```bash
+# from the GitHub release (private repo: download with your authenticated gh, no tokens in URLs)
+gh release download v0.1.0 -R <owner>/paseo-together -p 'paseo-together-0.1.0.tgz' -p SHA256SUMS
+sha256sum -c SHA256SUMS
+tar -xzOf paseo-together-0.1.0.tgz package/scripts/install.sh > install.sh   # read it before running
+sudo bash install.sh --tarball paseo-together-0.1.0.tgz --sha256 "$(cut -d' ' -f1 SHA256SUMS)" --dry-run
+sudo bash install.sh --tarball paseo-together-0.1.0.tgz --sha256 "$(cut -d' ' -f1 SHA256SUMS)"
+sudoedit /etc/paseo-together/gateway.env        # set PT_PUBLIC_URL / PT_ALLOWED_HOSTS
+```
+
+## 2. First administrator (terminal, once; no default password)
+```bash
+set -a; . /etc/paseo-together/gateway.env; set +a
+sudo -u pt-gateway --preserve-env=PT_DB,PT_QUEUE_DIR,PT_PUBLIC_URL node /opt/paseo-together/current/gateway/dist/cli.js create-admin sam
+sudo systemctl start paseo-together-gateway
+```
+Open `http://<lxc-ip>:18080/_pt/`, sign in. **Administration → Add a user** creates your friend with a temporary password; they must choose their own at first sign-in.
+Each new user gets a personal backend (provisioned within seconds; "Preparing…" turns into "Open").
+
+## 3. Verify before cutover (checklist — these are the tests not run in CI)
+1. `systemctl list-units 'paseo-together-backend@*'` shows one unit per user; `ps -o user= -C node` shows distinct `pt-u-…` users.
+2. As Sam's backend user, confirm you cannot read Jay's data: `sudo -u pt-u-<sam> cat /var/lib/paseo-together/backends/u-<jay>/home/.paseo/config.json` → *Permission denied*; same for `/var/lib/paseo-together/secrets/u-<jay>/daemon-secret`.
+3. `curl -s localhost:<backend port>/api/status` → 401 (the secret is required). `ls -l /var/lib/paseo-together/secrets/u-*/daemon-secret` must show `-rw-r----- pt-u-… pt-gateway` (gateway can read it; nobody else can).
+4. Sign in on two browsers/phones as two users; confirm each sees only their own space; share a shared space and unshare it while the other user has Paseo open → their page disconnects.
+5. Each user: portal → **Connect GitHub**, complete the code flow, then `git clone/push` a throwaway repo from a terminal in their own space and confirm authorship/credentials.
+6. `sudo reboot`; confirm everything returns (`scripts/healthcheck.sh`). In-flight agent turns are interrupted by a restart; sessions and history persist on disk.
+
+Provider logins (Claude Code, Codex, OpenCode) are per backend: open a terminal inside your space in Paseo and run the provider's own login (`claude`, `codex login`, …). Credentials land in *your* backend home only.
+
+## 4. Cutover (only after step 3 passes and you approve)
+Cloudflare Tunnel: change the origin for `paseo.denby.dev` from `http://localhost:80` to `http://localhost:18080` (Zero Trust → Tunnels → Public hostname). Keep the old service running until you are happy; reverting the origin is the rollback.
+Leave `PT_TRUST_LOOPBACK_PROXY=1` so rate limiting sees the real client IP (cloudflared connects from loopback). Do not expose 18080 to the LAN/Internet directly; bind stays `127.0.0.1`.
+Your existing projects remain in the original daemon (`/home/paseo/.paseo`); importing them into a personal space is a manual copy in v0.1.
+
+## 5. Operate
+| Task | Command |
+|---|---|
+| Status / health | `scripts/healthcheck.sh` · `systemctl status paseo-together-gateway` |
+| Logs | `journalctl -u paseo-together-gateway -f` · `journalctl -u 'paseo-together-backend@*' -f` |
+| Backup (gateway DB + registry) | `sudo scripts/backup.sh /var/backups/paseo-together` |
+| Full backup | Proxmox `vzdump` of the container (**backend homes hold credentials**: encrypt and restrict) |
+| Reset a password | `ptctl reset-password <user>` (revokes all sessions) or admin UI |
+| Upgrade | install the new tarball with `install.sh` (switches `current` atomically; take `backup.sh` first) |
+| Rollback | `sudo scripts/rollback.sh <old-version> [/var/backups/…/gateway-<stamp>.db]` |
+| Remove a user's access | admin UI → Disable (sessions revoked, streams closed). Data stays on disk. |

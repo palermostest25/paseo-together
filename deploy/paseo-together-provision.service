@@ -1,0 +1,14 @@
+[Unit]
+Description=Paseo Together provisioner (root; validates queue requests, creates unprivileged backend users)
+
+[Service]
+Type=oneshot
+# Root is required ONLY here: creating system users. It consumes strictly-validated requests; see docs/threat-model.md.
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning /opt/paseo-together/current/worker/dist/provision.js
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes

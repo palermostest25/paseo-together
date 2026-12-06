@@ -1,0 +1,35 @@
+# Threat model
+
+## Boundaries that are real (when installed with the root installer)
+1. **Gateway auth/ACL** — every request, WebSocket upgrade and portal API call is authenticated by a server-side session and authorized by `policy.can()` *per request*. Tested.
+2. **Daemon secret** — each daemon only accepts a 256-bit random bearer; clients never learn it; loopback only. Tested (direct unauthenticated and guessed-bearer calls fail).
+3. **Unix-user separation** — one system user per backend, `0700` homes, `0750 user:pt-gateway` secret directories, no shared groups. *Provisioned by the installer; NOT verified in this repository's test run (no root available).*
+4. **Control channel** — workers connect out and prove identity by HMAC over a random nonce with their own secret; replies are scoped to the authenticated ref. Tested incl. impostors.
+5. **Provisioner input validation** — queue files are untrusted; strict regex, derived names, quarantine on mismatch. Unit-tested.
+
+## Not boundaries (deterrence or best-effort)
+* In **dev mode / any setup where backends share one Unix user**, nothing separates users' terminals from each other's files. Do not use it for real separation.
+* Users inside a space can run arbitrary commands as that space's Unix user. A shared space is one trust domain: any member can read everything in it, including provider/GitHub credentials stored there.
+* Loopback ports are reachable by every local Unix user; protection is the secret, not the port. (Optional defense in depth: nftables `meta skuid` rules per backend port — not shipped, untested.)
+* Revocation cannot recall clones, screenshots, or files already downloaded; it only stops future access and cuts live streams.
+* Admins can create/disable users and reset passwords (and therefore sign in as them). That is an inherent power of a password-resetting admin; it is audited, and admins get **no** implicit access to space contents via the API, but an admin with root on the host can read anything.
+* The host root user, Proxmox host and Cloudflare account are fully trusted.
+
+## Threats considered
+| Threat | Mitigation |
+|---|---|
+| Password guessing | scrypt N=2^15; per-IP and per-username lockout; identical errors and timing for unknown users |
+| Session theft | opaque 256-bit token, SHA-256 at rest, `HttpOnly; SameSite=Lax; Secure` (+`__Host-` prefix over HTTPS), 7-day idle / 30-day absolute expiry, password change revokes other sessions |
+| CSRF / login CSRF | same-origin check on every state-changing request incl. proxied ones; per-session CSRF header on portal API; cross-site WebSocket blocked by Origin check |
+| Host-header / SSRF | allow-listed hosts; registry can only yield `127.0.0.1:<port>`; secret path derived, never read from client or registry |
+| Header spoofing | `Authorization`, `Cookie`, `X-Forwarded-*`, `CF-Connecting-IP` etc. stripped before proxying; client IP trusted only from a loopback peer when explicitly enabled |
+| Bypass via relay/pairing | relay disabled and env-locked in each daemon |
+| Credential leakage via env | worker builds the daemon environment from an allow-list; `GH_CONFIG_DIR`/`HOME`/`GIT_CONFIG_GLOBAL` are per backend |
+| Malicious queue file → root | provisioner re-validates; request can only choose a ref of the form `[us]-<10 hex>` and personal/shared |
+| Stale access after unshare | membership removal deletes the row, closes live sockets immediately, resets the session's active space; 5 s sweeper backstops |
+
+## Residual risks to read before inviting anyone
+* The Paseo UI inside a space can enable features (e.g. installing plugins) in *that space's* daemon; for shared spaces that affects all members.
+* `/api/files/download` and its capability tokens are daemon-generated; they are only reachable after gateway auth.
+* The gateway holds every backend's daemon secret (it must, to proxy). Compromise of the gateway user = access to all spaces. It runs as an unprivileged, hardened service.
+* No MFA in v0.1. Put Cloudflare Access in front if you want it.

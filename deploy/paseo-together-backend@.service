@@ -1,0 +1,34 @@
+[Unit]
+Description=Paseo Together backend %i (isolated Paseo daemon)
+After=network-online.target paseo-together-gateway.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=pt-%i
+Group=pt-%i
+EnvironmentFile=/etc/paseo-together/backends/%i.env
+WorkingDirectory=/var/lib/paseo-together/backends/%i
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning /opt/paseo-together/current/worker/dist/worker.js --ref %i --base /var/lib/paseo-together/backends --secrets-root /var/lib/paseo-together/secrets --port ${PT_PORT} --paseo-bin /usr/bin/paseo --control /run/paseo-together/gateway-control.sock
+Restart=on-failure
+RestartSec=5
+# stop daemon + agents + terminals together; in-flight agent turns are interrupted on restart (sessions persist on disk)
+KillMode=control-group
+TimeoutStopSec=60
+# Agents run arbitrary user commands, so hardening is limited to what cannot break normal development work:
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+LimitNOFILE=65536
+# Resource guardrails so one backend cannot starve the host (tune in a drop-in):
+TasksMax=4096
+
+[Install]
+WantedBy=multi-user.target

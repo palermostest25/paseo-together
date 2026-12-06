@@ -1,0 +1,11 @@
+Paseo Together
+Copyright 2026 Paseo Together contributors
+
+This project is original work. It contains NO source code copied from Paseo or from any Paseo plugin.
+It interoperates with a separately installed Paseo (https://github.com/getpaseo/paseo, Apache-2.0,
+Copyright (c) 2025-present Mohamed Boudra) by launching the `paseo` executable and speaking its public
+HTTP/WebSocket interface. Paseo is not redistributed in this repository or in release artifacts.
+
+Runtime dependencies bundled in release tarballs:
+  ws        MIT            https://github.com/websockets/ws
+  bcryptjs  BSD-3-Clause   https://github.com/dcodeIO/bcrypt.js

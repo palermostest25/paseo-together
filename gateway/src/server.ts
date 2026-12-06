@@ -1,0 +1,581 @@
+import http from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { openDb } from "./db.ts";
+import { Store, USERNAME_RE, type SessionRow, type UserRow } from "./store.ts";
+import { getDummyHash, hashPassword, safeEqual, validatePasswordPolicy, verifyPassword } from "./crypto.ts";
+import { can, type Action, type Principal, type SpaceInfo, type SpaceRole } from "./policy.ts";
+import { FailureLimiter } from "./ratelimit.ts";
+import { BackendRegistry, ProvisionQueue } from "./backends.ts";
+import { WorkerHub } from "./workerctl.ts";
+import { LiveRegistry, isBlockedBackendPath, isSafeRequestTarget, proxyHttp, proxyWebSocket } from "./proxy.ts";
+
+export interface GatewayConfig {
+  dbPath: string;
+  listenHost: string;
+  listenPort: number;
+  publicUrl: string; // e.g. https://paseo.denby.dev
+  allowedHosts: string[]; // hostnames (no port) accepted in Host/Origin
+  cookieSecure: boolean;
+  trustLoopbackProxy: boolean; // honor CF-Connecting-IP / X-Forwarded-For only when the TCP peer is loopback
+  backendsFile: string;
+  secretsRoot: string;
+  controlSocket: string;
+  queueDir: string;
+  portalDir?: string;
+  sweepIntervalMs?: number;
+}
+
+export function configFromEnv(env = process.env): GatewayConfig {
+  const state = env.PT_STATE_DIR ?? "/var/lib/paseo-together/gateway";
+  const publicUrl = env.PT_PUBLIC_URL ?? "http://127.0.0.1:18080";
+  const [host, port] = (env.PT_LISTEN ?? "127.0.0.1:18080").split(/:(?=\d+$)/);
+  return {
+    dbPath: env.PT_DB ?? join(state, "gateway.db"),
+    listenHost: host ?? "127.0.0.1",
+    listenPort: Number(port ?? 18080),
+    publicUrl,
+    allowedHosts: (env.PT_ALLOWED_HOSTS ?? new URL(publicUrl).hostname).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
+    cookieSecure: env.PT_COOKIE_SECURE ? env.PT_COOKIE_SECURE === "1" : publicUrl.startsWith("https:"),
+    trustLoopbackProxy: env.PT_TRUST_LOOPBACK_PROXY === "1",
+    backendsFile: env.PT_BACKENDS_FILE ?? "/var/lib/paseo-together/registry/backends.json",
+    secretsRoot: env.PT_SECRETS_ROOT ?? "/var/lib/paseo-together/secrets",
+    controlSocket: env.PT_CONTROL_SOCKET ?? "/run/paseo-together/gateway-control.sock",
+    queueDir: env.PT_QUEUE_DIR ?? "/var/lib/paseo-together/provision-queue",
+  };
+}
+
+const MAX_BODY = 64 * 1024;
+const SAFE_METHODS = new Set(["GET", "HEAD"]);
+
+class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function parseCookies(h: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of (h ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+
+export interface Gateway {
+  server: http.Server;
+  store: Store;
+  live: LiveRegistry;
+  config: GatewayConfig;
+  listen(): Promise<number>;
+  close(): Promise<void>;
+  sweep(): number;
+  hub: WorkerHub;
+}
+
+export function createGateway(config: GatewayConfig, deps: { store?: Store } = {}): Gateway {
+  const store = deps.store ?? new Store(openDb(config.dbPath));
+  const live = new LiveRegistry();
+  const registry = new BackendRegistry(config.backendsFile, config.secretsRoot);
+  const queue = new ProvisionQueue(config.queueDir);
+  const hub = new WorkerHub(config.controlSocket, (ref) => { const b = registry.resolve(ref); return b ? registry.secret(b) : null; });
+  const loginIpLimiter = new FailureLimiter(30, 15 * 60_000, 15 * 60_000);
+  const loginUserLimiter = new FailureLimiter(6, 15 * 60_000, 15 * 60_000);
+  const cookieName = config.cookieSecure ? "__Host-pt_session" : "pt_session";
+  const portalDir = config.portalDir ?? join(dirname(fileURLToPath(import.meta.url)), "..", "portal");
+  const assets: Record<string, { type: string; body: Buffer }> = {};
+  for (const [name, type] of [["portal.html", "text/html; charset=utf-8"], ["portal.js", "text/javascript; charset=utf-8"], ["portal.css", "text/css; charset=utf-8"]] as const) {
+    assets[name] = { type, body: readFileSync(join(portalDir, name)) };
+  }
+  const allowedHosts = new Set(config.allowedHosts);
+
+  // ---------- helpers ----------
+  const clientIp = (req: IncomingMessage): string => {
+    const peer = req.socket.remoteAddress ?? "unknown";
+    const loop = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
+    if (config.trustLoopbackProxy && loop) {
+      const cf = req.headers["cf-connecting-ip"];
+      if (typeof cf === "string" && cf) return cf.trim().slice(0, 64);
+      const xff = req.headers["x-forwarded-for"];
+      if (typeof xff === "string" && xff) return (xff.split(",")[0] ?? peer).trim().slice(0, 64);
+    }
+    return peer;
+  };
+  const hostOk = (req: IncomingMessage): boolean => {
+    const h = String(req.headers.host ?? "").toLowerCase();
+    return allowedHosts.has(h.replace(/:\d+$/, ""));
+  };
+  const originOk = (req: IncomingMessage): boolean => {
+    const o = req.headers.origin;
+    if (typeof o !== "string" || !o) return false;
+    try {
+      const u = new URL(o);
+      return u.host.toLowerCase() === String(req.headers.host ?? "").toLowerCase() && allowedHosts.has(u.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
+  };
+  const securityHeaders = (res: ServerResponse): void => {
+    res.setHeader("x-content-type-options", "nosniff");
+    res.setHeader("referrer-policy", "same-origin");
+    res.setHeader("x-frame-options", "DENY");
+    if (config.cookieSecure) res.setHeader("strict-transport-security", "max-age=31536000");
+  };
+  const sendJson = (res: ServerResponse, status: number, body: unknown, extra: Record<string, string | string[]> = {}): void => {
+    const data = JSON.stringify(body);
+    res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "content-length": Buffer.byteLength(data), ...extra });
+    res.end(data);
+  };
+  const readJson = (req: IncomingMessage): Promise<Record<string, unknown>> =>
+    new Promise((resolve, reject) => {
+      const ct = String(req.headers["content-type"] ?? "");
+      if (!ct.toLowerCase().startsWith("application/json")) return reject(new HttpError(415, "Content-Type must be application/json"));
+      const chunks: Buffer[] = [];
+      let size = 0;
+      req.on("data", (c: Buffer) => {
+        size += c.length;
+        if (size > MAX_BODY) {
+          reject(new HttpError(413, "Request too large"));
+          req.destroy();
+        } else chunks.push(c);
+      });
+      req.on("end", () => {
+        try {
+          const v = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+          if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error();
+          resolve(v as Record<string, unknown>);
+        } catch {
+          reject(new HttpError(400, "Invalid JSON"));
+        }
+      });
+      req.on("error", reject);
+    });
+  const setCookie = (token: string, maxAgeSec: number): string =>
+    `${cookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${config.cookieSecure ? "; Secure" : ""}`;
+
+  interface Auth {
+    user: UserRow;
+    session: SessionRow;
+    token: string;
+  }
+  const authenticate = (req: IncomingMessage): Auth | null => {
+    const token = parseCookies(req.headers.cookie)[cookieName];
+    if (!token || token.length > 200) return null;
+    const r = store.resolveSession(token);
+    return r ? { ...r, token } : null;
+  };
+  const principal = (u: UserRow): Principal => ({ userId: u.id, role: u.role, disabled: u.disabled });
+  const spaceInfo = (s: { id: number; kind: "personal" | "shared"; ownerUserId: number; archived: boolean }): SpaceInfo => ({ id: s.id, kind: s.kind, ownerUserId: s.ownerUserId, archived: s.archived });
+  /** Authorize or throw 404 (do not reveal that a space the caller can't access exists). */
+  const requireSpace = (user: UserRow, spaceId: number, action: Action) => {
+    const space = Number.isInteger(spaceId) ? store.getSpace(spaceId) : null;
+    if (!space) throw new HttpError(404, "Not found");
+    const role = store.membershipRole(space.id, user.id);
+    if (!can(principal(user), spaceInfo(space), role, action)) {
+      // Members who can see the space get an honest 403; everyone else gets 404 so existence is not revealed.
+      const visible = role !== null && can(principal(user), spaceInfo(space), role, "space.use");
+      throw new HttpError(visible ? 403 : 404, visible ? "You do not have permission to do that." : "Not found");
+    }
+    return { space, role };
+  };
+  const requireAdmin = (a: Auth): void => {
+    if (a.user.role !== "admin") throw new HttpError(403, "Administrator only");
+  };
+  const str = (v: unknown, max: number): string => {
+    if (typeof v !== "string") throw new HttpError(400, "Invalid input");
+    const t = v.trim();
+    if (!t || t.length > max) throw new HttpError(400, "Invalid input");
+    return t;
+  };
+  const newUserBackendRef = (): string => `u-${randomBytes(5).toString("hex")}`;
+  const newSharedBackendRef = (): string => `s-${randomBytes(5).toString("hex")}`;
+
+  const closeLive = (pred: (c: { sessionId: number; userId: number; spaceId: number }) => boolean, reason: string): void => {
+    live.closeWhere(pred, reason);
+  };
+
+  // ---------- portal JSON API ----------
+  async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    const path = url.pathname.slice("/_pt/api".length);
+    const method = req.method ?? "GET";
+    const ip = clientIp(req);
+
+    if (method === "POST" && path === "/login") {
+      if (!originOk(req)) throw new HttpError(403, "Bad origin");
+      const body = await readJson(req);
+      const username = typeof body.username === "string" ? body.username.trim().toLowerCase().slice(0, 64) : "";
+      const password = typeof body.password === "string" ? body.password : "";
+      const wait = Math.max(loginIpLimiter.retryAfter(`ip:${ip}`), loginUserLimiter.retryAfter(`u:${username}`));
+      if (wait > 0) {
+        store.audit(null, "login.rate_limited", username.slice(0, 24), ip);
+        return sendJson(res, 429, { error: "Too many attempts. Try again later." }, { "retry-after": String(Math.ceil(wait / 1000)) });
+      }
+      const user = USERNAME_RE.test(username) ? store.getUserByName(username) : null;
+      const ok = await verifyPassword(password, user ? user.passwordHash : await getDummyHash());
+      if (!user || !ok || user.disabled) {
+        loginIpLimiter.fail(`ip:${ip}`);
+        loginUserLimiter.fail(`u:${username}`);
+        store.audit(user?.id ?? null, "login.failed", user ? user.username : null, ip);
+        return sendJson(res, 401, { error: "Incorrect username or password." });
+      }
+      loginIpLimiter.success(`ip:${ip}`);
+      loginUserLimiter.success(`u:${username}`);
+      const { token, row } = store.createSession(user.id, String(req.headers["user-agent"] ?? ""));
+      store.audit(user.id, "login.ok", user.username, ip, { session: row.id });
+      return sendJson(res, 200, { ok: true, csrf: row.csrfToken, mustChangePassword: user.mustChangePassword }, { "set-cookie": setCookie(token, 30 * 24 * 3600) });
+    }
+
+    if (method === "GET" && path === "/csrf-probe") return sendJson(res, 200, { ok: true });
+
+    const a = authenticate(req);
+    if (!a) return sendJson(res, 401, { error: "Not signed in." });
+
+    if (!SAFE_METHODS.has(method)) {
+      if (!originOk(req)) throw new HttpError(403, "Bad origin");
+      const h = req.headers["x-pt-csrf"];
+      if (typeof h !== "string" || !safeEqual(h, a.session.csrfToken)) throw new HttpError(403, "CSRF check failed");
+    }
+
+    if (method === "POST" && path === "/logout") {
+      store.revokeSessionByToken(a.token);
+      closeLive((c) => c.sessionId === a.session.id, "signed out");
+      store.audit(a.user.id, "logout", a.user.username, ip);
+      return sendJson(res, 200, { ok: true }, { "set-cookie": setCookie("", 0) });
+    }
+
+    if (method === "GET" && path === "/me") {
+      const spaces = store.listSpacesFor(a.user.id).map(({ space, role }) => ({
+        id: space.id,
+        name: space.name,
+        kind: space.kind,
+        role,
+        ready: !!(registry.resolve(space.backendRef) && registry.secret(registry.resolve(space.backendRef)!)),
+        owner: store.getUser(space.ownerUserId)?.username ?? "",
+        active: a.session.activeSpaceId === space.id,
+      }));
+      return sendJson(res, 200, {
+        user: { id: a.user.id, username: a.user.username, displayName: a.user.displayName, role: a.user.role },
+        csrf: a.session.csrfToken,
+        mustChangePassword: a.user.mustChangePassword,
+        spaces,
+      });
+    }
+
+    if (method === "POST" && path === "/password") {
+      const b = await readJson(req);
+      const cur = typeof b.current === "string" ? b.current : "";
+      const next = typeof b.next === "string" ? b.next : "";
+      if (!(await verifyPassword(cur, a.user.passwordHash))) return sendJson(res, 403, { error: "Current password is incorrect." });
+      const bad = validatePasswordPolicy(next);
+      if (bad) return sendJson(res, 400, { error: bad });
+      store.setPassword(a.user.id, await hashPassword(next), false);
+      const revoked = store.revokeUserSessions(a.user.id, a.session.id);
+      closeLive((c) => revoked.includes(c.sessionId), "password changed");
+      store.audit(a.user.id, "password.changed", a.user.username, ip, { revokedSessions: revoked.length });
+      return sendJson(res, 200, { ok: true, revokedOtherSessions: revoked.length });
+    }
+
+    if (a.user.mustChangePassword) throw new HttpError(403, "You must change your password first.");
+
+    if (method === "GET" && path === "/sessions") return sendJson(res, 200, { sessions: store.listSessions(a.user.id).map((s) => ({ ...s, current: s.id === a.session.id })) });
+    if (method === "POST" && path === "/sessions/revoke-others") {
+      const revoked = store.revokeUserSessions(a.user.id, a.session.id);
+      closeLive((c) => revoked.includes(c.sessionId), "session revoked");
+      store.audit(a.user.id, "sessions.revoke_others", a.user.username, ip, { count: revoked.length });
+      return sendJson(res, 200, { ok: true, revoked: revoked.length });
+    }
+
+    // ---- GitHub (per user; ALWAYS the caller's own personal backend, never the active/shared space) ----
+    if (path.startsWith("/github")) {
+      const mine = store.personalSpaceOf(a.user.id);
+      if (!mine) throw new HttpError(404, "Not found");
+      const call = async (payload: Record<string, unknown>) => {
+        try { return await hub.call(mine.backendRef, payload); } catch { throw new HttpError(503, "Your environment is not ready yet."); }
+      };
+      if (method === "GET" && path === "/github") return sendJson(res, 200, await call({ op: "gh.status" }));
+      if (method === "POST" && path === "/github/login") { store.audit(a.user.id, "github.login.start", null, ip); return sendJson(res, 200, await call({ op: "gh.login.start" })); }
+      if (method === "POST" && path === "/github/cancel") return sendJson(res, 200, await call({ op: "gh.login.cancel" }));
+      if (method === "POST" && path === "/github/logout") { store.audit(a.user.id, "github.logout", null, ip); return sendJson(res, 200, await call({ op: "gh.logout" })); }
+      if (method === "POST" && path === "/github/identity") {
+        const b = await readJson(req);
+        const r = await call({ op: "git.identity", name: str(b.name, 100), email: str(b.email, 200) });
+        if (r.error) throw new HttpError(400, "Invalid git identity.");
+        store.audit(a.user.id, "github.identity", null, ip);
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+
+    // ---- spaces ----
+    if (method === "POST" && path === "/spaces/open") {
+      const b = await readJson(req);
+      const { space } = requireSpace(a.user, Number(b.spaceId), "space.use");
+      store.setActiveSpace(a.session.id, space.id);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (method === "POST" && path === "/spaces") {
+      const b = await readJson(req);
+      const name = str(b.name, 60);
+      const ref = newSharedBackendRef();
+      const space = store.createSharedSpace(name, a.user.id, ref);
+      queue.request(ref, "shared", a.user.username);
+      store.audit(a.user.id, "space.created", String(space.id), ip);
+      return sendJson(res, 201, { id: space.id });
+    }
+    let m = /^\/spaces\/(\d+)\/members$/.exec(path);
+    if (m) {
+      const id = Number(m[1]);
+      if (method === "GET") {
+        requireSpace(a.user, id, "space.members.read");
+        return sendJson(res, 200, { members: store.listMembers(id) });
+      }
+      if (method === "POST") {
+        const { space } = requireSpace(a.user, id, "space.members.manage");
+        if (space.kind === "personal") throw new HttpError(400, "Personal spaces cannot be shared. Create a shared space instead.");
+        const b = await readJson(req);
+        const target = store.getUserByName(str(b.username, 24).toLowerCase());
+        const role = b.role === "owner" ? "owner" : "editor";
+        if (!target || target.disabled) throw new HttpError(404, "No such user.");
+        store.addMember(space.id, target.id, role as SpaceRole, a.user.id);
+        store.audit(a.user.id, "space.member_added", `${space.id}:${target.id}`, ip, { role });
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+    m = /^\/spaces\/(\d+)\/members\/(\d+)$/.exec(path);
+    if (m && method === "DELETE") {
+      const id = Number(m[1]);
+      const targetId = Number(m[2]);
+      const selfLeave = targetId === a.user.id;
+      const { space } = requireSpace(a.user, id, selfLeave ? "space.use" : "space.members.manage");
+      if (space.kind === "personal") throw new HttpError(400, "Cannot change membership of a personal space.");
+      try {
+        if (!store.removeMember(space.id, targetId)) throw new HttpError(404, "Not a member.");
+      } catch (e) {
+        if (e instanceof HttpError) throw e;
+        throw new HttpError(409, "A space must keep at least one owner.");
+      }
+      // Revocation is immediate: cut every live stream this user has on the space. New requests fail authorization.
+      closeLive((c) => c.userId === targetId && c.spaceId === space.id, "access revoked");
+      store.audit(a.user.id, "space.member_removed", `${space.id}:${targetId}`, ip);
+      return sendJson(res, 200, { ok: true });
+    }
+    m = /^\/spaces\/(\d+)\/(rename|archive)$/.exec(path);
+    if (m && method === "POST") {
+      const id = Number(m[1]);
+      if (m[2] === "rename") {
+        const { space } = requireSpace(a.user, id, "space.rename");
+        if (space.kind === "personal") throw new HttpError(400, "Personal spaces cannot be renamed.");
+        store.renameSpace(space.id, str((await readJson(req)).name, 60));
+      } else {
+        const { space } = requireSpace(a.user, id, "space.archive");
+        if (space.kind === "personal") throw new HttpError(400, "Personal spaces cannot be archived.");
+        store.setArchived(space.id, true);
+        closeLive((c) => c.spaceId === space.id, "space archived");
+        store.audit(a.user.id, "space.archived", String(space.id), ip);
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // ---- admin (management rights only; never grants access to space contents) ----
+    if (path.startsWith("/admin/")) {
+      requireAdmin(a);
+      if (method === "GET" && path === "/admin/users") {
+        return sendJson(res, 200, { users: store.listUsers().map((u) => ({ id: u.id, username: u.username, displayName: u.displayName, role: u.role, disabled: u.disabled })) });
+      }
+      if (method === "GET" && path === "/admin/audit") return sendJson(res, 200, { events: store.recentAudit(200) });
+      if (method === "POST" && path === "/admin/users") {
+        const b = await readJson(req);
+        const username = str(b.username, 24).toLowerCase();
+        if (!USERNAME_RE.test(username)) throw new HttpError(400, "Username must be 3-24 characters: lowercase letters, digits, - or _, starting with a letter.");
+        if (store.getUserByName(username)) throw new HttpError(409, "That username is taken.");
+        const temp = typeof b.password === "string" ? b.password : "";
+        const bad = validatePasswordPolicy(temp);
+        if (bad) throw new HttpError(400, bad);
+        const role = b.role === "admin" ? "admin" : "member";
+        const ref = newUserBackendRef();
+        const { user } = store.createUser({ username, displayName: typeof b.displayName === "string" && b.displayName.trim() ? b.displayName.trim().slice(0, 60) : username, passwordHash: await hashPassword(temp), role, mustChangePassword: true, backendRef: ref });
+        queue.request(ref, "personal", username);
+        store.audit(a.user.id, "user.created", user.username, ip, { role });
+        return sendJson(res, 201, { id: user.id });
+      }
+      m = /^\/admin\/users\/(\d+)\/(disable|enable|reset-password|revoke-sessions)$/.exec(path);
+      if (m && method === "POST") {
+        const target = store.getUser(Number(m[1]));
+        if (!target) throw new HttpError(404, "No such user.");
+        const act = m[2];
+        if (act === "disable") {
+          if (target.role === "admin" && store.adminCount() <= 1) throw new HttpError(409, "Cannot disable the last administrator.");
+          if (target.id === a.user.id) throw new HttpError(409, "You cannot disable yourself.");
+          store.setDisabled(target.id, true);
+        } else if (act === "enable") store.setDisabled(target.id, false);
+        else if (act === "reset-password") {
+          const temp = (await readJson(req)).password;
+          const bad = validatePasswordPolicy(typeof temp === "string" ? temp : "");
+          if (bad) throw new HttpError(400, bad);
+          store.setPassword(target.id, await hashPassword(temp as string), true);
+        }
+        if (act !== "enable") {
+          const revoked = store.revokeUserSessions(target.id);
+          closeLive((c) => c.userId === target.id, "account changed");
+          void revoked;
+        }
+        store.audit(a.user.id, `user.${act}`, target.username, ip);
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+
+    throw new HttpError(404, "Not found");
+  }
+
+  // ---------- proxying ----------
+  function backendFor(a: Auth): { backend: ReturnType<BackendRegistry["resolve"]> & object; secret: string; spaceId: number } | HttpError {
+    if (a.user.mustChangePassword) return new HttpError(403, "Password change required");
+    const spaceId = a.session.activeSpaceId;
+    if (spaceId === null) return new HttpError(409, "No active space");
+    let space;
+    try {
+      space = requireSpace(a.user, spaceId, "space.use").space;
+    } catch {
+      // stale active space (e.g. access revoked): fall back to the personal space instead of exposing anything
+      const p = store.personalSpaceOf(a.user.id);
+      store.setActiveSpace(a.session.id, p?.id ?? null);
+      return new HttpError(403, "You no longer have access to that space");
+    }
+    const backend = registry.resolve(space.backendRef);
+    const secret = backend ? registry.secret(backend) : null;
+    if (!backend || !secret) return new HttpError(503, "This environment is still being prepared.");
+    return { backend, secret, spaceId: space.id };
+  }
+
+  function serveAsset(res: ServerResponse, name: string): void {
+    const a = assets[name]!;
+    res.writeHead(200, {
+      "content-type": a.type,
+      "cache-control": "no-cache",
+      "content-security-policy": "default-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    });
+    res.end(a.body);
+  }
+
+  const server = http.createServer((req, res) => {
+    securityHeaders(res);
+    void (async () => {
+      try {
+        if (!isSafeRequestTarget(req.url)) throw new HttpError(400, "Bad request");
+        const url = new URL(req.url ?? "/", "http://x");
+        if (url.pathname === "/_pt/healthz") return sendJson(res, 200, { ok: true });
+        if (url.pathname === "/_pt/readyz") {
+          store.userCount();
+          return sendJson(res, 200, { ok: true });
+        }
+        if (!hostOk(req)) return sendJson(res, 421, { error: "Unknown host" });
+        if (url.pathname.startsWith("/_pt/api/")) return await handleApi(req, res, url);
+        if (url.pathname === "/_pt" || url.pathname === "/_pt/" || url.pathname === "/_pt/login") return serveAsset(res, "portal.html");
+        if (url.pathname === "/_pt/portal.js") return serveAsset(res, "portal.js");
+        if (url.pathname === "/_pt/portal.css") return serveAsset(res, "portal.css");
+        if (url.pathname.startsWith("/_pt/")) throw new HttpError(404, "Not found");
+
+        // Everything else belongs to the active space's Paseo web UI / API.
+        const a = authenticate(req);
+        const wantsHtml = SAFE_METHODS.has(req.method ?? "") && String(req.headers.accept ?? "").includes("text/html");
+        if (!a) {
+          if (wantsHtml) {
+            res.writeHead(302, { location: "/_pt/" });
+            return void res.end();
+          }
+          return sendJson(res, 401, { error: "Not signed in." });
+        }
+        if (!SAFE_METHODS.has(req.method ?? "") && !originOk(req)) throw new HttpError(403, "Bad origin");
+        if (isBlockedBackendPath(req.url ?? "")) throw new HttpError(404, "Not found");
+        const target = backendFor(a);
+        if (target instanceof HttpError) {
+          if (wantsHtml) {
+            res.writeHead(302, { location: "/_pt/" });
+            return void res.end();
+          }
+          throw target;
+        }
+        proxyHttp(req, res, target.backend, target.secret);
+      } catch (e) {
+        if (res.headersSent) return void res.destroy();
+        if (e instanceof HttpError) return sendJson(res, e.status, { error: e.message });
+        console.error("[gateway] unhandled error:", e instanceof Error ? e.message : "unknown");
+        sendJson(res, 500, { error: "Internal error" });
+      }
+    })();
+  });
+
+  const reject = (socket: Duplex, status: number, text: string): void => {
+    socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    socket.destroy();
+  };
+  server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    socket.on("error", () => {});
+    try {
+      if (!hostOk(req)) return reject(socket, 421, "Misdirected Request");
+      if (!originOk(req)) return reject(socket, 403, "Forbidden"); // browsers always send Origin on WebSocket
+      const a = authenticate(req);
+      if (!a) return reject(socket, 401, "Unauthorized");
+      if (!isSafeRequestTarget(req.url)) return reject(socket, 400, "Bad Request");
+      const url = new URL(req.url ?? "/", "http://x");
+      if (url.pathname.startsWith("/_pt/") || isBlockedBackendPath(req.url ?? "")) return reject(socket, 404, "Not Found");
+      const target = backendFor(a);
+      if (target instanceof HttpError) return reject(socket, target.status === 503 ? 503 : 403, "Forbidden");
+      proxyWebSocket(req, socket, head, target.backend, target.secret, live, { sessionId: a.session.id, userId: a.user.id, spaceId: target.spaceId });
+    } catch {
+      reject(socket, 500, "Internal Server Error");
+    }
+  });
+
+  /** Re-authorize every live stream; closes any whose session/membership/space state changed (even if changed out-of-process). */
+  function sweep(): number {
+    return live.closeWhere((c) => {
+      const s = store.isSessionLive(c.sessionId);
+      if (!s) return true;
+      const space = store.getSpace(c.spaceId);
+      const user = store.getUser(s.userId);
+      if (!space || !user) return true;
+      return !can(principal(user), spaceInfo(space), store.membershipRole(space.id, user.id), "space.use");
+    }, "access changed");
+  }
+  const sweeper = setInterval(sweep, config.sweepIntervalMs ?? 5000);
+  sweeper.unref();
+
+  return {
+    server,
+    store,
+    live,
+    config,
+    sweep,
+    hub,
+    listen: async () => {
+      await hub.listen();
+      return new Promise((resolve) => {
+        server.listen(config.listenPort, config.listenHost, () => resolve((server.address() as { port: number }).port));
+      });
+    },
+    close: () =>
+      new Promise((resolve) => {
+        clearInterval(sweeper);
+        hub.close();
+        live.closeWhere(() => true, "shutdown");
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
+  };
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const cfg = configFromEnv();
+  const gw = createGateway(cfg);
+  void gw.listen().then((p) => console.log(`[gateway] listening on ${cfg.listenHost}:${p}`));
+  const stop = () => void gw.close().then(() => process.exit(0));
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+}

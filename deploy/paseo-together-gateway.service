@@ -1,0 +1,38 @@
+[Unit]
+Description=Paseo Together gateway (login, access control, routing)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=pt-gateway
+Group=pt-gateway
+EnvironmentFile=/etc/paseo-together/gateway.env
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning /opt/paseo-together/current/gateway/dist/server.js
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=paseo-together
+RuntimeDirectoryMode=0755
+StateDirectory=paseo-together/gateway
+StateDirectoryMode=0700
+# Hardening (gateway never needs root, devices, or write access outside its state/queue):
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/paseo-together/gateway /var/lib/paseo-together/provision-queue /run/paseo-together
+ReadOnlyPaths=/var/lib/paseo-together/registry /var/lib/paseo-together/secrets
+
+[Install]
+WantedBy=multi-user.target

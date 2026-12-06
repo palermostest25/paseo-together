@@ -1,0 +1,24 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      PT_PASEO_CLI_DIR: /usr/local/lib/node_modules/@getpaseo/cli
+      PT_PASEO_BIN: /usr/local/bin/paseo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      # Integration tests run against the REAL Paseo release this project is pinned to.
+      - run: npm install -g @getpaseo/cli@0.19.2
+      - run: npm run test:integration
+      - run: bash scripts/build-release.sh
+      - uses: actions/upload-artifact@v4
+        with: { name: release, path: build/* }
