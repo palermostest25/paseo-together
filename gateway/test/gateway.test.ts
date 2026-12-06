@@ -68,6 +68,19 @@ function openWs(cookie: string, origin: string | null = `http://127.0.0.1:${port
     ws.on("unexpected-response", (_q, res) => reject(Object.assign(new Error("rejected"), { status: res.statusCode })));
   });
 }
+function rawWs(opts: { headers?: Record<string, string>; protocols?: string[]; hello?: unknown }) {
+  return new Promise<{ opened: boolean; protocol: string; messages: string[]; closeCode: number; status?: number }>((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, opts.protocols ?? [], { headers: opts.headers ?? {} });
+    const messages: string[] = []; let opened = false;
+    ws.on("open", () => { opened = true; if (opts.hello !== undefined) ws.send(JSON.stringify(opts.hello)); });
+    ws.on("message", (d) => messages.push(d.toString()));
+    ws.on("unexpected-response", (_q, res) => resolve({ opened, protocol: "", messages, closeCode: -1, status: res.statusCode }));
+    ws.on("close", (code) => resolve({ opened, protocol: ws.protocol, messages, closeCode: code }));
+    ws.on("error", () => {});
+    setTimeout(() => { ws.terminate(); resolve({ opened, protocol: ws.protocol, messages, closeCode: -2 }); }, 8000).unref();
+  });
+}
+const HELLO_PW = { type: "hello", clientId: "app-1", clientType: "mobile", protocolVersion: 1, auth: { kind: "password", password: "x" } };
 const echo = (ws: WebSocket, msg: string) => new Promise<string>((r) => { ws.once("message", (d) => r(d.toString())); ws.send(msg); });
 
 before(async () => {
@@ -194,7 +207,9 @@ test("share → invitee can use; unshare → access, stale routes and live strea
 });
 
 test("WebSocket: requires session + same-origin; bearer subprotocol from the client is never forwarded", async () => {
-  await assert.rejects(openWs("", `http://127.0.0.1:${port}`), (e: any) => e.status === 401);
+  const anon = await rawWs({ hello: HELLO_PW });
+  assert.equal(anon.closeCode, 4401, "no credentials: closes like a password-protected daemon");
+  assert.deepEqual(anon.messages.map((m) => JSON.parse(m)), [{ type: "hello.rejected", reason: "password_required", accepts: ["password"] }]);
   const sam = await login("sam", PW);
   await assert.rejects(openWs(sam.cookie, "http://evil.example"), (e: any) => e.status === 403);
   await assert.rejects(openWs(sam.cookie, null), (e: any) => e.status === 403);
@@ -250,6 +265,84 @@ test("new users must change their temporary password before anything else", asyn
   assert.equal((await call("POST", "/_pt/api/password", { cookie: kai.cookie, csrf: kai.csrf, body: { current: "temporary passphrase 1", next: "kai chose this one!" } })).status, 200);
 });
 
+test("app passwords: created once, stored hashed, listed without the secret, per-user ownership", async () => {
+  const sam = await login("sam", PW); const jay = await login("jay", "a brand new passphrase");
+  const made = await call("POST", "/_pt/api/app-tokens", { cookie: sam.cookie, csrf: sam.csrf, body: { spaceId: ids.samSpace, label: "Phone" } });
+  assert.equal(made.status, 201); assert.match(made.json.token, /^pt_[A-Za-z0-9_-]{40,}$/);
+  assert.match(made.json.token, /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/, "must be a valid Paseo client bearer password");
+  const list = await call("GET", "/_pt/api/app-tokens", { cookie: sam.cookie });
+  assert.equal(list.json.tokens.length >= 1, true); assert.ok(!list.text.includes(made.json.token));
+  const rows = JSON.stringify(store.db.prepare("SELECT * FROM app_tokens").all());
+  assert.ok(!rows.includes(made.json.token), "only a hash is stored");
+  assert.equal((await call("POST", "/_pt/api/app-tokens", { cookie: jay.cookie, csrf: jay.csrf, body: { spaceId: ids.samSpace, label: "x" } })).status, 404, "cannot mint a token for someone else's space");
+  assert.equal((await call("DELETE", `/_pt/api/app-tokens/${made.json.id}`, { cookie: jay.cookie, csrf: jay.csrf })).status, 404, "cannot revoke someone else's token");
+  assert.equal((await call("GET", "/_pt/api/me", { headers: { authorization: `Bearer ${made.json.token}` } })).status, 401, "an app password never opens the portal API");
+});
+
+test("app passwords over HTTP: bearer works without cookie/Origin, is bound to its space, CORS for app.paseo.sh, health probe", async () => {
+  const sam = await login("sam", PW); const jay = await login("jay", "a brand new passphrase");
+  const st = (await call("POST", "/_pt/api/app-tokens", { cookie: sam.cookie, csrf: sam.csrf, body: { spaceId: ids.samSpace, label: "Desktop" } })).json.token;
+  const jt = (await call("POST", "/_pt/api/app-tokens", { cookie: jay.cookie, csrf: jay.csrf, body: { spaceId: ids.jaySpace, label: "Phone" } })).json.token;
+  samBackend.seen.length = 0;
+  const r = await call("GET", "/api/status", { origin: null, headers: { authorization: `Bearer ${st}`, origin: "https://app.paseo.sh" } });
+  assert.equal(r.status, 200); assert.equal(r.json.backend, "SAM");
+  assert.equal(r.headers["access-control-allow-origin"], "https://app.paseo.sh"); assert.equal(r.headers["access-control-allow-credentials"], undefined);
+  assert.equal(samBackend.seen.at(-1)!.headers.authorization, "Bearer sam-secret", "the app password is replaced by the daemon secret");
+  assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${jt}` } })).json.backend, "JAY", "each token reaches only its own space");
+  assert.equal((await call("GET", "/api/status", { headers: { authorization: "Bearer pt_not-a-real-token" } })).status, 401);
+  assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${st.slice(0, -2)}xx` } })).status, 401);
+  const pre = await call("OPTIONS", "/api/status", { origin: null, headers: { origin: "https://app.paseo.sh", "access-control-request-method": "GET", "access-control-request-headers": "authorization" } });
+  assert.equal(pre.status, 204); assert.match(String(pre.headers["access-control-allow-headers"]), /authorization/);
+  const health = await call("GET", "/api/health", { origin: null });
+  assert.equal(health.status, 200); assert.equal(health.json.status, "ok");
+});
+
+test("app passwords over WebSocket: header and paseo.bearer subprotocol (echoed), wrong/missing => daemon-style rejection", async () => {
+  const sam = await login("sam", PW);
+  const tok = (await call("POST", "/_pt/api/app-tokens", { cookie: sam.cookie, csrf: sam.csrf, body: { spaceId: ids.samSpace, label: "WS" } })).json.token as string;
+  // header credential (no cookie, no Origin: native client)
+  const viaHeader = await new Promise<string>((resolve, reject) => { const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { authorization: `Bearer ${tok}` } }); ws.on("open", () => echo(ws, "a").then((m) => { ws.close(); resolve(m); })); ws.on("error", reject); });
+  assert.equal(viaHeader, "SAM:a");
+  // subprotocol credential (browser clients such as app.paseo.sh cannot set headers); the protocol MUST be echoed back
+  const viaProto = await new Promise<{ m: string; proto: string }>((resolve, reject) => { const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, [`paseo.bearer.${tok}`], { headers: { origin: "https://app.paseo.sh" } }); ws.on("open", () => echo(ws, "b").then((m) => { const proto = ws.protocol; ws.close(); resolve({ m, proto }); })); ws.on("error", reject); });
+  assert.equal(viaProto.m, "SAM:b"); assert.equal(viaProto.proto, `paseo.bearer.${tok}`);
+  assert.ok(!samBackend.seen.some((s) => String(s.headers["sec-websocket-protocol"] ?? "").includes(tok)), "client token never forwarded to the backend");
+  // wrong token => hello.rejected incorrect_password + 4401 (the apps show their password prompt)
+  const bad = await rawWs({ protocols: ["paseo.bearer.pt_wrong"], hello: HELLO_PW });
+  assert.equal(bad.closeCode, 4401); assert.equal(JSON.parse(bad.messages[0]!).reason, "incorrect_password");
+  assert.equal(bad.protocol, "paseo.bearer.pt_wrong", "subprotocol echoed so the client can read the rejection");
+});
+
+test("app passwords: revoke / unshare / disable cut live streams and stop working immediately", async () => {
+  const sam = await login("sam", PW); const jay = await login("jay", "a brand new passphrase");
+  // revoke
+  const t1 = (await call("POST", "/_pt/api/app-tokens", { cookie: jay.cookie, csrf: jay.csrf, body: { spaceId: ids.jaySpace, label: "r" } })).json;
+  const w1 = await new Promise<WebSocket>((resolve, reject) => { const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { authorization: `Bearer ${t1.token}` } }); ws.on("open", () => resolve(ws)); ws.on("error", reject); });
+  const closed1 = new Promise<number>((r) => w1.on("close", (c) => r(c)));
+  assert.equal((await call("DELETE", `/_pt/api/app-tokens/${t1.id}`, { cookie: jay.cookie, csrf: jay.csrf })).status, 200);
+  assert.ok(await Promise.race([closed1, new Promise((r) => setTimeout(() => r(-1), 2000))]) !== -1, "live stream closed on revoke");
+  assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${t1.token}` } })).status, 401);
+  // unshare: Jay's token for a shared space dies with his membership
+  const sp = await call("POST", "/_pt/api/spaces", { cookie: sam.cookie, csrf: sam.csrf, body: { name: "Tok space" } });
+  store.db.prepare("UPDATE spaces SET backend_ref = 's-retired' || id WHERE backend_ref = 's-team0000001'").run(); // one backend per space
+  store.db.prepare("UPDATE spaces SET backend_ref = 's-team0000001' WHERE id = ?").run(sp.json.id);
+  await call("POST", `/_pt/api/spaces/${sp.json.id}/members`, { cookie: sam.cookie, csrf: sam.csrf, body: { username: "jay", role: "editor" } });
+  const t2 = (await call("POST", "/_pt/api/app-tokens", { cookie: jay.cookie, csrf: jay.csrf, body: { spaceId: sp.json.id, label: "shared" } })).json;
+  assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${t2.token}` } })).json.backend, "TEAM");
+  const w2 = await new Promise<WebSocket>((resolve, reject) => { const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { authorization: `Bearer ${t2.token}` } }); ws.on("open", () => resolve(ws)); ws.on("error", reject); });
+  const closed2 = new Promise<number>((r) => w2.on("close", (c) => r(c)));
+  await call("DELETE", `/_pt/api/spaces/${sp.json.id}/members/${ids.jay}`, { cookie: sam.cookie, csrf: sam.csrf });
+  assert.ok(await Promise.race([closed2, new Promise((r) => setTimeout(() => r(-1), 2000))]) !== -1, "live stream closed on unshare");
+  assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${t2.token}` } })).status, 401, "token for an unshared space is dead");
+  // disable user: all their tokens die
+  const t3 = (await call("POST", "/_pt/api/app-tokens", { cookie: jay.cookie, csrf: jay.csrf, body: { spaceId: ids.jaySpace, label: "d" } })).json;
+  assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${t3.token}` } })).status, 200);
+  await call("POST", `/_pt/api/admin/users/${ids.jay}/disable`, { cookie: sam.cookie, csrf: sam.csrf, body: {} });
+  assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${t3.token}` } })).status, 401);
+  await call("POST", `/_pt/api/admin/users/${ids.jay}/enable`, { cookie: sam.cookie, csrf: sam.csrf, body: {} });
+  assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${t3.token}` } })).status, 401, "re-enabling the user does not resurrect revoked tokens");
+});
+
 test("login rate limiting locks the username after repeated failures (even with the right password)", async () => {
   for (let i = 0; i < 6; i++) await login("sam", "definitely wrong one");
   const locked = await login("sam", PW);
@@ -270,4 +363,11 @@ test("audit log records security events without secrets", () => {
   assert.ok(events.some((e) => e.action === "login.failed") && events.some((e) => e.action === "space.member_removed"));
   const blob = JSON.stringify(events);
   assert.ok(!blob.includes(PW) && !blob.includes("scrypt$") && !blob.includes("sam-secret"));
+});
+
+test("app password guessing is rate limited per client IP (even a valid token is refused while locked)", async () => {
+  for (let i = 0; i < 61; i++) await call("GET", "/api/status", { headers: { authorization: `Bearer pt_guess${i}` } });
+  const rejected = await rawWs({ protocols: ["paseo.bearer.pt_guess_again"], hello: HELLO_PW });
+  assert.equal(rejected.closeCode, 4401);
+  assert.equal((await call("GET", "/api/status", { headers: { authorization: "Bearer pt_whatever" } })).status, 401);
 });

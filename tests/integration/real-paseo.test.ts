@@ -132,6 +132,29 @@ test("a client that tries to supply its own daemon credential cannot reach anoth
   assert.equal((await get(gwPort, "/api/status", { host: `127.0.0.1:${gwPort}`, authorization: `Bearer ${samSecret}` })).status, 401);
 });
 
+test("native-app path: Paseo's own client with an APP PASSWORD (no cookie, no Origin) connects, is scoped to its space, and gets proper auth errors", async () => {
+  const { DaemonClient, getDaemonAuthFailureReason } = await import(require.resolve("@getpaseo/client/internal/daemon-client")) as typeof import("@getpaseo/client/internal/daemon-client");
+  const samId = store.getUserByName("sam")!.id, jayId = store.getUserByName("jay")!.id;
+  const samTok = store.createAppToken(samId, store.personalSpaceOf(samId)!.id, "int-test").token;
+  const jayTok = store.createAppToken(jayId, store.personalSpaceOf(jayId)!.id, "int-test").token;
+  // honour the headers/protocols options exactly as a real client transport does (Authorization header + paseo.bearer subprotocol)
+  const mk = (password?: string) => new DaemonClient({
+    url: `ws://127.0.0.1:${gwPort}/ws`, clientId: `app-${Math.random().toString(36).slice(2)}`, clientType: "mobile", ...(password ? { password } : {}),
+    webSocketFactory: ((url: string, options?: { headers?: Record<string, string>; protocols?: string[] }) => new WebSocket(url, options?.protocols ?? [], { headers: options?.headers ?? {} })) as never,
+    reconnect: { enabled: false }, connectTimeoutMs: 20_000,
+  });
+  const sam = mk(samTok), jay = mk(jayTok);
+  try {
+    await sam.connect(); await jay.connect();
+    assert.ok(JSON.stringify(await sam.fetchWorkspaces()).includes("sam-private-project"), "Sam's app password reaches Sam's space");
+    assert.ok(!JSON.stringify(await jay.fetchWorkspaces()).includes("sam-private-project"), "Jay's app password does not");
+  } finally { await sam.close(); await jay.close(); }
+  await assert.rejects(mk().connect(), (e: unknown) => getDaemonAuthFailureReason(e) === "password_required", "no password => the app is told a password is required");
+  await assert.rejects(mk("pt_definitely-wrong-password").connect(), (e: unknown) => getDaemonAuthFailureReason(e) === "incorrect_password", "wrong password => 'incorrect password'");
+  const st = await get(gwPort, "/api/status", { host: `127.0.0.1:${gwPort}`, authorization: `Bearer ${samTok}`, origin: "https://app.paseo.sh" });
+  assert.equal(st.status, 200); assert.equal(st.headers["access-control-allow-origin"], "https://app.paseo.sh");
+});
+
 test("killing a daemon only affects that user; gateway returns a clean error, no leak", async () => {
   const sam = await login("sam");
   killGroup(procs[0]!, "SIGKILL"); // worker + its daemon child (systemd does this via cgroup in production)

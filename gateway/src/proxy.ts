@@ -71,7 +71,8 @@ export function proxyHttp(req: IncomingMessage, res: ServerResponse, backend: Ba
 }
 
 export interface LiveConn {
-  sessionId: number;
+  sessionId: number | null; // cookie-session connections
+  tokenId: number | null; // app-password connections
   userId: number;
   spaceId: number;
   close: (reason: string) => void;
@@ -123,7 +124,8 @@ export function proxyWebSocket(
   backend: Backend,
   secret: string,
   live: LiveRegistry,
-  meta: { sessionId: number; userId: number; spaceId: number },
+  meta: { sessionId: number | null; tokenId: number | null; userId: number; spaceId: number },
+  echoProtocol?: string,
 ): void {
   const target = new URL(backend.url);
   const offered = String(req.headers["sec-websocket-protocol"] ?? "")
@@ -179,7 +181,9 @@ export function proxyWebSocket(
   });
   upstream.once("open", () => {
     upstreamOpen = true;
-    if (upstream.protocol) chosenProtocol.set(req, upstream.protocol);
+    // Clients that authenticated with a `paseo.bearer.*` subprotocol require it to be echoed (as the real daemon does).
+    const echo = echoProtocol ?? upstream.protocol;
+    if (echo) chosenProtocol.set(req, echo);
     wss.handleUpgrade(req, socket, head, (ws) => {
       downstream = ws;
       unregister = live.add({
@@ -206,4 +210,35 @@ export function proxyWebSocket(
     }
   });
   upstream.on("close", (code, reason) => finish(code, reason.toString()));
+}
+
+/**
+ * Behave like a password-protected Paseo daemon for a client that presented no (or a wrong) credential: complete the
+ * WebSocket handshake, wait for the client's hello, answer `hello.rejected` (so Paseo apps show their password prompt)
+ * and close with the daemon's auth-failure code 4401. Nothing is forwarded anywhere.
+ */
+export function rejectWebSocket(req: IncomingMessage, socket: Duplex, head: Buffer, reason: "password_required" | "incorrect_password", echoProtocol?: string): void {
+  if (echoProtocol) chosenProtocol.set(req, echoProtocol);
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    const text = reason === "password_required" ? "Password required" : "Incorrect password";
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { ws.close(4401, text); } catch { ws.terminate(); }
+    };
+    const timer = setTimeout(finish, 15_000);
+    ws.once("message", (data) => {
+      try {
+        const hello = JSON.parse(data.toString()) as { auth?: unknown; capabilities?: Record<string, unknown> };
+        if (hello.auth || hello.capabilities?.["hello_rejection"] === true) { // same condition as the daemon (websocket-server.js rejectHello)
+          ws.send(JSON.stringify({ type: "hello.rejected", reason, accepts: ["password"] }), finish);
+          return;
+        }
+      } catch { /* not JSON: just close */ }
+      finish();
+    });
+    ws.on("error", () => {});
+  });
 }

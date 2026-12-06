@@ -194,6 +194,43 @@ export class Store {
     return rows.map((r) => r.id);
   }
 
+  // ---- app passwords (native apps / app.paseo.sh) ----
+  createAppToken(userId: number, spaceId: number, label: string): { token: string; id: number } {
+    const token = "pt_" + newToken(32); // 'pt_' + base64url: valid as a Paseo client password / bearer
+    const res = this.db.prepare("INSERT INTO app_tokens (user_id, space_id, label, token_hash, created_at) VALUES (?,?,?,?,?)").run(userId, spaceId, label, hashToken(token), this.now());
+    return { token, id: Number(res.lastInsertRowid) };
+  }
+  resolveAppToken(token: string): { id: number; userId: number; spaceId: number } | null {
+    const r = this.db.prepare("SELECT id, user_id, space_id, last_used_at FROM app_tokens WHERE token_hash = ? AND revoked_at IS NULL").get(hashToken(token)) as Row | undefined;
+    if (!r) return null;
+    const t = this.now();
+    if (r.last_used_at === null || t - (r.last_used_at as number) > 60_000) this.db.prepare("UPDATE app_tokens SET last_used_at = ? WHERE id = ?").run(t, r.id as number);
+    return { id: r.id as number, userId: r.user_id as number, spaceId: r.space_id as number };
+  }
+  isTokenLive(tokenId: number): { userId: number } | null {
+    const r = this.db.prepare("SELECT user_id FROM app_tokens WHERE id = ? AND revoked_at IS NULL").get(tokenId) as { user_id: number } | undefined;
+    const user = r ? this.getUser(r.user_id) : null;
+    return user && !user.disabled ? { userId: user.id } : null;
+  }
+  listAppTokens(userId: number): { id: number; label: string; spaceId: number; spaceName: string; createdAt: number; lastUsedAt: number | null }[] {
+    return (this.db.prepare("SELECT t.id, t.label, t.space_id, s.name AS space_name, t.created_at, t.last_used_at FROM app_tokens t JOIN spaces s ON s.id = t.space_id WHERE t.user_id = ? AND t.revoked_at IS NULL ORDER BY t.id DESC").all(userId) as Row[]).map((r) => ({
+      id: r.id as number, label: r.label as string, spaceId: r.space_id as number, spaceName: r.space_name as string, createdAt: r.created_at as number, lastUsedAt: (r.last_used_at as number | null) ?? null,
+    }));
+  }
+  countAppTokens(userId: number): number {
+    return (this.db.prepare("SELECT COUNT(*) AS c FROM app_tokens WHERE user_id = ? AND revoked_at IS NULL").get(userId) as { c: number }).c;
+  }
+  /** Revoke one token owned by `userId`. Returns whether it existed. */
+  revokeAppToken(userId: number, tokenId: number): boolean {
+    return this.db.prepare("UPDATE app_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL").run(this.now(), tokenId, userId).changes > 0;
+  }
+  revokeUserAppTokens(userId: number): void {
+    this.db.prepare("UPDATE app_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(this.now(), userId);
+  }
+  revokeAppTokensForSpace(userId: number, spaceId: number): void {
+    this.db.prepare("UPDATE app_tokens SET revoked_at = ? WHERE user_id = ? AND space_id = ? AND revoked_at IS NULL").run(this.now(), userId, spaceId);
+  }
+
   // ---- spaces & membership ----
   getSpace(id: number): SpaceRow | null {
     const r = this.db.prepare("SELECT * FROM spaces WHERE id = ?").get(id) as Row | undefined;
@@ -252,6 +289,7 @@ export class Store {
         if (owners <= 1) throw new Error("cannot remove the last owner");
       }
       this.db.prepare("DELETE FROM space_members WHERE space_id = ? AND user_id = ?").run(spaceId, userId);
+      this.revokeAppTokensForSpace(userId, spaceId);
       // an affected user's sessions pointing at this space fall back to their personal space
       const personal = this.personalSpaceOf(userId);
       this.db.prepare("UPDATE sessions SET active_space_id = ? WHERE active_space_id = ? AND user_id = ?").run(personal?.id ?? null, spaceId, userId);

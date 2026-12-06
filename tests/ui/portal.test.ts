@@ -95,3 +95,20 @@ test("sharing UI: create a shared space, invite a user, list shows them; markup 
   assert.match(dlg.textContent ?? "", /@jay/);
   assert.deepEqual(errors, []);
 });
+
+test("apps & devices UI: create an app password (shown once, valid format), then revoke it", async () => {
+  const { doc, settle, until, errors } = await openPortal(); await settle();
+  setVal(doc.querySelector("#u")!, "sam"); setVal(doc.querySelector("#p")!, PW);
+  doc.querySelector("form")!.dispatchEvent(new doc.defaultView!.Event("submit", { cancelable: true, bubbles: true }));
+  await until(() => (doc.body.textContent ?? "").includes("Apps & devices"));
+  const label = doc.querySelector('input[placeholder^="Name, e.g."]')!; setVal(label, "Sam's iPhone");
+  label.closest("form")!.dispatchEvent(new doc.defaultView!.Event("submit", { cancelable: true, bubbles: true }));
+  await until(() => !!doc.querySelector('input[readonly]'));
+  const shown = (doc.querySelector('input[readonly]') as HTMLInputElement).value;
+  assert.match(shown, /^pt_[A-Za-z0-9_-]{40,}$/); assert.match(doc.body.textContent ?? "", /will not be shown again/);
+  const revoke = [...doc.querySelectorAll("button")].find((b) => b.textContent === "Revoke")!;
+  revoke.dispatchEvent(new doc.defaultView!.Event("click", { bubbles: true }));
+  await until(() => !doc.querySelector('input[readonly]') && ![...doc.querySelectorAll("button")].some((b) => b.textContent === "Revoke"));
+  assert.ok(!(doc.body.textContent ?? "").includes(shown), "token gone from the page after revoke");
+  assert.deepEqual(errors, []);
+});

@@ -1,14 +1,14 @@
 # Test report — v0.1.0 (pre-release)
 
 Environment: Debian 13 LXC, Node 22.23, **Paseo 0.19.2 (real daemons)**, run as an unprivileged user **without root/sudo, systemd access, or a browser**.
-Automated: **44 tests, 44 pass, 0 fail, 0 skipped** (`npm run typecheck && npm test && npm run test:integration`).
+Automated: **51 tests, 51 pass, 0 fail, 0 skipped** (`npm run typecheck && npm test && npm run test:integration`).
 
 | Suite | Tests | What it covers |
 |---|---|---|
-| `gateway/test` | 23 | policy, scrypt, tokens, rate limiter, login/logout, concurrent sessions, CSRF, origin/host checks, header stripping + secret injection, ACLs, share/unshare with live-WebSocket cut, sweeper, expiry, password change, forced change, disable user, audit hygiene |
+| `gateway/test` | 28 | policy, scrypt, tokens, rate limiter, login/logout, concurrent sessions, CSRF, origin/host checks, header stripping + secret injection, ACLs, share/unshare with live-WebSocket cut, sweeper, expiry, password change, forced change, disable user, audit hygiene |
 | `worker/test` | 9 | env allow-list, forced daemon config, device-flow parser, GitHub identity isolation (fake `gh`; real `gh` with an empty config dir), provisioner validation (hostile input), EPIPE crash regression |
-| `tests/integration` | 9 | **real Paseo 0.19.2** daemons launched by our worker behind the real gateway; Paseo's own client library connecting through the gateway without any daemon password; Sam's project absent from Jay's daemon; worker↔hub HMAC control channel incl. impostors; killing one backend doesn't affect another |
-| `tests/ui` | 3 | `portal.js` executed in **jsdom** (not a real browser) against the real gateway: login error, login, admin vs member UI, sign-out, create shared space, invite, XSS-safe rendering. (This found and fixed a real bug: the login error was being wiped.) |
+| `tests/integration` | 10 | **real Paseo 0.19.2** daemons launched by our worker behind the real gateway; Paseo's own client library connecting through the gateway without any daemon password; **the same client library used as a native app with only an app password (no cookie/Origin), incl. "password required"/"incorrect password" errors**; Sam's project absent from Jay's daemon; worker↔hub HMAC control channel incl. impostors; killing one backend doesn't affect another |
+| `tests/ui` | 4 | `portal.js` executed in **jsdom** (not a real browser) against the real gateway: login error, login, admin vs member UI, sign-out, create shared space, invite, XSS-safe rendering. (This found and fixed a real bug: the login error was being wiped.) |
 
 ## Bugs found by these tests and fixed before release
 1. **Worker crash on `EPIPE`** (found by an intermittent integration failure, ~1 run in 5): a child (`gh`) exiting before reading stdin raised an unhandled stream error that killed the worker and orphaned its control connection. Fixed; deterministic regression test fails 3/3 without the fix.
@@ -41,6 +41,7 @@ Legend: **PASS** automated and passing · **PARTIAL** part verified, gap stated 
 | Management | PARTIAL | portal admin endpoints are admin-only (tested). Plugin allow-listing for shared spaces not implemented |
 | Session security | PASS | expiry (absolute+idle), CSRF, rate limiting, revoked sessions, unauthorized/cross-origin WebSocket |
 | Mobile usability | NOT TESTED | responsive CSS only; no browser available to verify |
+| Native apps / app.paseo.sh | PARTIAL | verified with Paseo's own client library (the code the apps share) incl. CORS preflight and auth errors; **not tried with the real iOS/Android/desktop binaries or the hosted app.paseo.sh** |
 | Restart/reboot | NOT TESTED | needs the systemd install; units pass `systemd-analyze verify` syntax checks only |
 | Upgrade/rollback | NOT TESTED | `install.sh`/`rollback.sh` written and `bash -n` checked; tarball builds reproducibly; never executed as root |
 | Secrets | PARTIAL | tests assert the daemon secret/hashes never appear in browser responses or audit rows. Logs/diagnostics not scanned. |

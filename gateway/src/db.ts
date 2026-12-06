@@ -72,6 +72,25 @@ CREATE TABLE audit_events (
 CREATE INDEX audit_at ON audit_events(at);
 `,
   },
+  {
+    version: 2,
+    name: "app_tokens",
+    sql: `
+-- App passwords: per-user, per-space, revocable credentials for native Paseo apps and app.paseo.sh.
+-- Only a SHA-256 of the token is stored; the token itself is shown once at creation.
+CREATE TABLE app_tokens (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  space_id INTEGER NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+  label TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  revoked_at INTEGER
+);
+CREATE INDEX app_tokens_user ON app_tokens(user_id);
+`,
+  },
 ];
 
 export function openDb(path: string): DB {

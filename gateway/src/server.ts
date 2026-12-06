@@ -12,7 +12,7 @@ import { can, type Action, type Principal, type SpaceInfo, type SpaceRole } from
 import { FailureLimiter } from "./ratelimit.ts";
 import { BackendRegistry, ProvisionQueue } from "./backends.ts";
 import { WorkerHub } from "./workerctl.ts";
-import { LiveRegistry, isBlockedBackendPath, isSafeRequestTarget, proxyHttp, proxyWebSocket } from "./proxy.ts";
+import { LiveRegistry, isBlockedBackendPath, isSafeRequestTarget, proxyHttp, proxyWebSocket, rejectWebSocket } from "./proxy.ts";
 
 export interface GatewayConfig {
   dbPath: string;
@@ -88,6 +88,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
   const hub = new WorkerHub(config.controlSocket, (ref) => { const b = registry.resolve(ref); return b ? registry.secret(b) : null; });
   const loginIpLimiter = new FailureLimiter(30, 15 * 60_000, 15 * 60_000);
   const loginUserLimiter = new FailureLimiter(6, 15 * 60_000, 15 * 60_000);
+  const tokenFailLimiter = new FailureLimiter(60, 15 * 60_000, 15 * 60_000);
   const cookieName = config.cookieSecure ? "__Host-pt_session" : "pt_session";
   const portalDir = config.portalDir ?? join(dirname(fileURLToPath(import.meta.url)), "..", "portal");
   const assets: Record<string, { type: string; body: Buffer }> = {};
@@ -197,7 +198,42 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
   const newUserBackendRef = (): string => `u-${randomBytes(5).toString("hex")}`;
   const newSharedBackendRef = (): string => `s-${randomBytes(5).toString("hex")}`;
 
-  const closeLive = (pred: (c: { sessionId: number; userId: number; spaceId: number }) => boolean, reason: string): void => {
+  /** Bearer credential as presented by Paseo clients: `Authorization: Bearer` or a `paseo.bearer.<token>` subprotocol. */
+  const bearerOf = (req: IncomingMessage): { token: string | null; protocol: string | undefined } => {
+    const protocol = String(req.headers["sec-websocket-protocol"] ?? "").split(",").map((p) => p.trim()).find((p) => p.startsWith("paseo.bearer."));
+    const h = req.headers.authorization;
+    const m = typeof h === "string" ? /^Bearer\s+(\S{1,200})$/i.exec(h) : null;
+    return { token: m?.[1] ?? (protocol ? protocol.split(".").slice(2).join(".").slice(0, 200) : null), protocol };
+  };
+  type TokenAuth = { tokenId: number; user: UserRow; spaceId: number };
+  /** Authenticate an app password. Returns null for any failure (counted per client IP). */
+  const tokenAuth = (req: IncomingMessage, token: string | null): TokenAuth | null => {
+    if (!token || !token.startsWith("pt_")) return null;
+    const ip = clientIp(req);
+    if (tokenFailLimiter.retryAfter(`ip:${ip}`) > 0) return null;
+    const row = store.resolveAppToken(token);
+    const user = row ? store.getUser(row.userId) : null;
+    const space = row ? store.getSpace(row.spaceId) : null;
+    if (!row || !user || !space || user.disabled || user.mustChangePassword || !can(principal(user), spaceInfo(space), store.membershipRole(space.id, user.id), "space.use")) {
+      tokenFailLimiter.fail(`ip:${ip}`);
+      return null;
+    }
+    return { tokenId: row.id, user, spaceId: space.id };
+  };
+  /** Cross-origin access for bearer-authenticated callers (app.paseo.sh, native webviews). No cookies, so no ambient authority. */
+  const bearerCors = (req: IncomingMessage, res: ServerResponse): void => {
+    const o = req.headers.origin;
+    res.setHeader("access-control-allow-origin", typeof o === "string" && o ? o : "*");
+    res.setHeader("vary", "Origin");
+  };
+  const targetForSpace = (spaceId: number) => {
+    const space = store.getSpace(spaceId);
+    const backend = space ? registry.resolve(space.backendRef) : null;
+    const secret = backend ? registry.secret(backend) : null;
+    return backend && secret ? { backend, secret } : null;
+  };
+
+  const closeLive = (pred: (c: { sessionId: number | null; tokenId: number | null; userId: number; spaceId: number }) => boolean, reason: string): void => {
     live.closeWhere(pred, reason);
   };
 
@@ -277,7 +313,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
       if (bad) return sendJson(res, 400, { error: bad });
       store.setPassword(a.user.id, await hashPassword(next), false);
       const revoked = store.revokeUserSessions(a.user.id, a.session.id);
-      closeLive((c) => revoked.includes(c.sessionId), "password changed");
+      closeLive((c) => c.sessionId !== null && revoked.includes(c.sessionId), "password changed");
       store.audit(a.user.id, "password.changed", a.user.username, ip, { revokedSessions: revoked.length });
       return sendJson(res, 200, { ok: true, revokedOtherSessions: revoked.length });
     }
@@ -287,9 +323,29 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
     if (method === "GET" && path === "/sessions") return sendJson(res, 200, { sessions: store.listSessions(a.user.id).map((s) => ({ ...s, current: s.id === a.session.id })) });
     if (method === "POST" && path === "/sessions/revoke-others") {
       const revoked = store.revokeUserSessions(a.user.id, a.session.id);
-      closeLive((c) => revoked.includes(c.sessionId), "session revoked");
+      closeLive((c) => c.sessionId !== null && revoked.includes(c.sessionId), "session revoked");
       store.audit(a.user.id, "sessions.revoke_others", a.user.username, ip, { count: revoked.length });
       return sendJson(res, 200, { ok: true, revoked: revoked.length });
+    }
+
+    // ---- app passwords for native apps / app.paseo.sh (bound to one space; shown once; revocable) ----
+    if (path === "/app-tokens" && method === "GET") return sendJson(res, 200, { tokens: store.listAppTokens(a.user.id) });
+    if (path === "/app-tokens" && method === "POST") {
+      const b = await readJson(req);
+      const { space } = requireSpace(a.user, Number(b.spaceId), "space.use");
+      if (store.countAppTokens(a.user.id) >= 20) throw new HttpError(409, "Too many app passwords. Revoke some first.");
+      const label = str(b.label, 60);
+      const { token, id } = store.createAppToken(a.user.id, space.id, label);
+      store.audit(a.user.id, "apptoken.created", `${id}:${space.id}`, ip);
+      return sendJson(res, 201, { id, token, host: new URL(config.publicUrl).host });
+    }
+    const mt = /^\/app-tokens\/(\d+)$/.exec(path);
+    if (mt && method === "DELETE") {
+      const id = Number(mt[1]);
+      if (!store.revokeAppToken(a.user.id, id)) throw new HttpError(404, "Not found");
+      closeLive((c) => c.tokenId === id, "app password revoked");
+      store.audit(a.user.id, "apptoken.revoked", String(id), ip);
+      return sendJson(res, 200, { ok: true });
     }
 
     // ---- GitHub (per user; ALWAYS the caller's own personal backend, never the active/shared space) ----
@@ -421,6 +477,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
           store.setPassword(target.id, await hashPassword(temp as string), true);
         }
         if (act !== "enable") {
+          store.revokeUserAppTokens(target.id);
           const revoked = store.revokeUserSessions(target.id);
           closeLive((c) => c.userId === target.id, "account changed");
           void revoked;
@@ -481,10 +538,36 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
         if (url.pathname === "/_pt/portal.css") return serveAsset(res, "portal.css");
         if (url.pathname.startsWith("/_pt/")) throw new HttpError(404, "Not found");
 
-        // Everything else belongs to the active space's Paseo web UI / API.
+        // CORS preflight for bearer-authenticated clients (preflights carry no credentials). Grants no cookie access.
+        if (req.method === "OPTIONS") {
+          bearerCors(req, res);
+          res.writeHead(204, { "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS", "access-control-allow-headers": "authorization, content-type, x-requested-with", "access-control-max-age": "600" });
+          return void res.end();
+        }
+        // Same unauthenticated liveness probe a Paseo daemon offers (apps call it before prompting for a password).
+        if (url.pathname === "/api/health" && SAFE_METHODS.has(req.method ?? "")) {
+          bearerCors(req, res);
+          return sendJson(res, 200, { status: "ok", timestamp: new Date().toISOString() });
+        }
+
+        // Everything else belongs to a space's Paseo web UI / API.
         const a = authenticate(req);
         const wantsHtml = SAFE_METHODS.has(req.method ?? "") && String(req.headers.accept ?? "").includes("text/html");
+        if (isBlockedBackendPath(req.url ?? "")) throw new HttpError(404, "Not found");
         if (!a) {
+          const b = bearerOf(req);
+          if (b.token) {
+            // App password (native apps / app.paseo.sh): bound to ONE space, authorized on every request.
+            const t = tokenAuth(req, b.token);
+            if (!t) {
+              bearerCors(req, res);
+              return sendJson(res, 401, { error: "Unauthorized" });
+            }
+            const target = targetForSpace(t.spaceId);
+            bearerCors(req, res);
+            if (!target) throw new HttpError(503, "This environment is still being prepared.");
+            return proxyHttp(req, res, target.backend, target.secret);
+          }
           if (wantsHtml) {
             res.writeHead(302, { location: "/_pt/" });
             return void res.end();
@@ -492,7 +575,6 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
           return sendJson(res, 401, { error: "Not signed in." });
         }
         if (!SAFE_METHODS.has(req.method ?? "") && !originOk(req)) throw new HttpError(403, "Bad origin");
-        if (isBlockedBackendPath(req.url ?? "")) throw new HttpError(404, "Not found");
         const target = backendFor(a);
         if (target instanceof HttpError) {
           if (wantsHtml) {
@@ -519,15 +601,27 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
     socket.on("error", () => {});
     try {
       if (!hostOk(req)) return reject(socket, 421, "Misdirected Request");
-      if (!originOk(req)) return reject(socket, 403, "Forbidden"); // browsers always send Origin on WebSocket
-      const a = authenticate(req);
-      if (!a) return reject(socket, 401, "Unauthorized");
       if (!isSafeRequestTarget(req.url)) return reject(socket, 400, "Bad Request");
       const url = new URL(req.url ?? "/", "http://x");
       if (url.pathname.startsWith("/_pt/") || isBlockedBackendPath(req.url ?? "")) return reject(socket, 404, "Not Found");
-      const target = backendFor(a);
-      if (target instanceof HttpError) return reject(socket, target.status === 503 ? 503 : 403, "Forbidden");
-      proxyWebSocket(req, socket, head, target.backend, target.secret, live, { sessionId: a.session.id, userId: a.user.id, spaceId: target.spaceId });
+      const a = authenticate(req);
+      if (a) {
+        // Cookie session = ambient credential => same-origin is mandatory (browsers always send Origin on WebSocket).
+        if (!originOk(req)) return reject(socket, 403, "Forbidden");
+        const target = backendFor(a);
+        if (target instanceof HttpError) return reject(socket, target.status === 503 ? 503 : 403, "Forbidden");
+        return proxyWebSocket(req, socket, head, target.backend, target.secret, live, { sessionId: a.session.id, tokenId: null, userId: a.user.id, spaceId: target.spaceId });
+      }
+      // No cookie session: an explicit app password (header or paseo.bearer subprotocol). Not ambient, so Origin is irrelevant.
+      const b = bearerOf(req);
+      const t = tokenAuth(req, b.token);
+      if (t) {
+        const target = targetForSpace(t.spaceId);
+        if (!target) return reject(socket, 503, "Service Unavailable");
+        return proxyWebSocket(req, socket, head, target.backend, target.secret, live, { sessionId: null, tokenId: t.tokenId, userId: t.user.id, spaceId: t.spaceId }, b.protocol);
+      }
+      // Behave like a password-protected daemon so Paseo apps show their password prompt.
+      rejectWebSocket(req, socket, head, b.token ? "incorrect_password" : "password_required", b.protocol);
     } catch {
       reject(socket, 500, "Internal Server Error");
     }
@@ -536,7 +630,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
   /** Re-authorize every live stream; closes any whose session/membership/space state changed (even if changed out-of-process). */
   function sweep(): number {
     return live.closeWhere((c) => {
-      const s = store.isSessionLive(c.sessionId);
+      const s = c.sessionId !== null ? store.isSessionLive(c.sessionId) : c.tokenId !== null ? store.isTokenLive(c.tokenId) : null;
       if (!s) return true;
       const space = store.getSpace(c.spaceId);
       const user = store.getUser(s.userId);

@@ -13,6 +13,7 @@ browser ──HTTPS──▶ Cloudflare Tunnel ──▶ gateway :18080 (login, 
                                           └──▶ Paseo daemon "team"  (shared space, members only)
 ```
 * **Space** = one isolated Paseo daemon. Everyone has a private personal space; create shared spaces and invite people (owner/editor).
+* **Apps:** the Paseo mobile/desktop apps and app.paseo.sh connect with per-user, per-space, revocable *app passwords* (Apps & devices in the portal).
 * The stock Paseo UI is served per space; the portal at `/_pt/` handles login, spaces, sharing, GitHub and admin.
 * Docs: [architecture decision](docs/architecture-decision.md) · [threat model](docs/threat-model.md) · [deployment](docs/deployment.md) · [test report](docs/test-report.md)
 
@@ -26,6 +27,6 @@ bash scripts/build-release.sh            # → build/paseo-together-<ver>.tgz + 
 Requires Node ≥ 22.13 (`node:sqlite`). Runtime deps: `ws`, `bcryptjs`. No native modules.
 
 ## Not in v0.1
-Per-project sharing/migration, viewer role, native-app login, team provider credential brokering, plugin allow-listing, MFA, automated Accounts-plugin install. See the architecture doc.
+Per-project sharing/migration, viewer role, team provider credential brokering, plugin allow-listing, MFA, automated Accounts-plugin install. See the architecture doc.
 
 License: Apache-2.0 (see `LICENSE`, `NOTICE`). Contains no Paseo source code.

@@ -15,6 +15,12 @@
 * Admins can create/disable users and reset passwords (and therefore sign in as them). That is an inherent power of a password-resetting admin; it is audited, and admins get **no** implicit access to space contents via the API, but an admin with root on the host can read anything.
 * The host root user, Proxmox host and Cloudflare account are fully trusted.
 
+## App passwords (native apps / app.paseo.sh)
+* 256-bit random `pt_...` tokens, SHA-256 at rest, shown once, max 20/user, each bound to **one space** and re-authorized (membership, disabled, archived) on every request and by the 5-second sweeper.
+* Revoked immediately (live streams closed) on: manual revoke, unshare, user disable, admin password reset. A user changing their own password does **not** revoke them (revoke devices individually or via admin reset).
+* A bearer token is not an ambient credential, so Origin/CSRF checks do not apply to it; CORS is granted to bearer callers only and never with credentials. Failed guesses are rate limited per client IP.
+* A leaked app password = full access to that one space until revoked. Treat it like a password; revoke lost devices from the portal.
+
 ## Threats considered
 | Threat | Mitigation |
 |---|---|

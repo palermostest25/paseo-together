@@ -47,6 +47,6 @@ portal (login, My projects / Shared with me, Manage access, GitHub, admin) lives
 ## Known gaps vs. the handoff (see `docs/test-report.md` for status)
 * Per-project sharing is not implemented: the shared unit is a *space* (a whole daemon). Moving an existing project between spaces is not implemented.
 * Viewer role not implemented (cannot be enforced per-connection without frame filtering). Roles: owner, editor.
-* Native desktop/mobile apps cannot use cookie auth; browser/PWA is the supported path in v0.1.
+* Native desktop/mobile apps cannot use cookie auth. **Solved in v0.1.1** with *app passwords*: a `pt_...` token (shown once, SHA-256 at rest, bound to one user+space, revocable) that the Paseo client presents exactly as it presents a daemon password (`Authorization: Bearer`, `paseo.bearer.*` subprotocol). The gateway authorizes the token on every request/upgrade, adds CORS for bearer callers (app.paseo.sh), and answers missing/incorrect credentials like a password-protected daemon (`hello.rejected` + close 4401) so apps show their password prompt. Verified with Paseo's own client library; **not yet verified with the actual iOS/Android/desktop app binaries**.
 * Accounts plugin is **per daemon** (accounts, bindings, `homes/<id>` credential dirs live under each `PASEO_HOME`), which fits this model — install it into each backend; not yet automated.
 * Shared team/API provider credentials: not implemented. Anything placed in a shared space is readable by every member with a terminal.

@@ -119,6 +119,31 @@
     return box;
   }
 
+  async function appsCard() {
+    const err = errBox(); const box = el("div", { class: "card" });
+    const render = async (fresh) => {
+      const { tokens } = await api("GET", "/app-tokens");
+      const sel = el("select", {}, ...me.spaces.map((s) => el("option", { value: s.id }, s.name + (s.kind === "shared" ? " (shared)" : " (private)"))));
+      const label = el("input", { placeholder: "Name, e.g. Sam's iPhone", maxlength: 60, required: true });
+      const kids = [el("strong", {}, "Apps & devices"),
+        el("p", { class: "muted small" }, "Use the Paseo mobile/desktop app (or app.paseo.sh): add a host with this site's address, port 443 with TLS, and paste an app password as the host password. Each app password opens exactly one space, can be revoked any time, and is shown only once.")];
+      if (fresh) {
+        const box2 = el("input", { readonly: true, value: fresh.token, style: "font-family:monospace" });
+        kids.push(el("div", { class: "card" }, el("strong", {}, "Your new app password (copy it now – it will not be shown again)"), box2,
+          el("p", { class: "muted small" }, "Host: ", fresh.host, " · TLS on · port 443"),
+          el("button", { onclick: () => { box2.select(); if (navigator.clipboard) navigator.clipboard.writeText(fresh.token); } }, "Copy")));
+      }
+      kids.push(el("form", { onsubmit: run(err, async () => { const r = await api("POST", "/app-tokens", { spaceId: Number(sel.value), label: label.value }); label.value = ""; await render(r); }) },
+        el("label", {}, "Space"), sel, el("label", {}, "Device name"), label, el("button", { class: "primary", type: "submit", style: "margin-top:8px" }, "Create app password")));
+      for (const t of tokens) kids.push(el("div", { class: "row card" }, el("span", {}, el("strong", {}, t.label), " ", el("span", { class: "muted small" }, "→ " + t.spaceName + (t.lastUsedAt ? " · last used " + new Date(t.lastUsedAt).toLocaleDateString() : " · never used"))),
+        el("button", { class: "danger", onclick: run(err, async () => { if (confirm("Revoke \"" + t.label + "\"? That device is signed out immediately.")) { await api("DELETE", "/app-tokens/" + t.id); await render(); } }) }, "Revoke")));
+      kids.push(err);
+      box.replaceChildren(...kids);
+    };
+    await render();
+    return box;
+  }
+
   async function adminView() {
     const err = errBox(); const box = el("div");
     const { users } = await api("GET", "/admin/users");
@@ -143,6 +168,7 @@
       el("h2", {}, "My projects"), ...me.spaces.filter((s) => s.kind === "personal").map(spaceCard),
       el("h2", {}, "Shared with me"), ...(me.spaces.filter((s) => s.kind === "shared").map(spaceCard)),
       newSpaceForm(),
+      el("h2", {}, "Apps & devices"), await appsCard(),
       el("h2", {}, "GitHub"), await githubCard(),
       el("h2", {}, "Account"), changePasswordView(false),
       el("div", { class: "actions" }, el("button", { onclick: run(err, async () => { const r = await api("POST", "/sessions/revoke-others", {}); alert("Signed out of " + r.revoked + " other session(s)."); }) }, "Sign out other devices")),
