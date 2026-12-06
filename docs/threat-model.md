@@ -39,3 +39,9 @@
 * `/api/files/download` and its capability tokens are daemon-generated; they are only reachable after gateway auth.
 * The gateway holds every backend's daemon secret (it must, to proxy). Compromise of the gateway user = access to all spaces. It runs as an unprivileged, hardened service.
 * No MFA in v0.1. Put Cloudflare Access in front if you want it.
+
+## Shared provider logins (v0.3.0)
+* **What it is:** an administrator stores a Claude subscription token (or Anthropic API key) once; the gateway pushes it over the authenticated control channel into the settings of each entitled person's own private environment (`~/.claude/settings.json` `env` block, 0600, only the two Claude variables, strictly validated; the user's other settings are preserved and a corrupt file is never overwritten).
+* **Deliberate trade-off:** anyone with access can read the token from inside their environment (their agents run commands there). This is inherent to sharing a login. Mitigations: admin-controlled per-person access, immediate removal on revoke, write-only storage, and the instruction to also revoke the token at the provider when someone must be cut off.
+* **Not exposed:** secrets are never returned by any API, never in the DB (only a short hint), audit log or logs; the vault is 0600 in a 0700 directory owned by the gateway user; non-admins cannot list or change logins; the worker accepts only the two known variable names and token-shaped values and never echoes values in errors.
+* **Residual risks:** the control socket carries the secret to the intended worker only (HMAC-authenticated per backend) on the local machine; a compromised gateway user or root can read the vault (same as the database); backups contain the vault (encrypt them).

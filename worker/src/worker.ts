@@ -5,6 +5,7 @@ import { createConnection } from "node:net";
 import { join } from "node:path";
 import { buildBackendEnv } from "./env.ts";
 import { buildDaemonConfig } from "./daemon-config.ts";
+import { applyCredentialEnv } from "./credentials.ts";
 import { ghLogout, ghSetupGit, ghStartLogin, ghStatus, setGitIdentity, type LoginAttempt } from "./gh.ts";
 
 interface Args {
@@ -92,7 +93,7 @@ function startControl(socketPath: string, home: string, secret: string): void {
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
-        let msg: { t?: string; nonce?: string; id?: string; op?: string; name?: string; email?: string };
+        let msg: { t?: string; nonce?: string; id?: string; op?: string; name?: string; email?: string; env?: Record<string, unknown> };
         try { msg = JSON.parse(line); } catch { console.error(`[worker ${REF}] control: unparsable line (${line.length} bytes)`); return sock.destroy(); }
         if (msg.t === "challenge" && typeof msg.nonce === "string") {
           sock.write(JSON.stringify({ ref: REF, proof: createHmac("sha256", secret).update(msg.nonce).digest("hex") }) + "\n");
@@ -103,7 +104,7 @@ function startControl(socketPath: string, home: string, secret: string): void {
       }
     });
   };
-  async function handle(req: { op?: string; name?: string; email?: string }): Promise<unknown> {
+  async function handle(req: { op?: string; name?: string; email?: string; env?: Record<string, unknown> }): Promise<unknown> {
     switch (req.op) {
       case "gh.status": return { ...(await ghStatus(home)), pending: attempt ? { code: attempt.code, url: attempt.url, expiresAt: attempt.expiresAt } : null };
       case "gh.login.start": {
@@ -116,6 +117,10 @@ function startControl(socketPath: string, home: string, secret: string): void {
       case "gh.login.cancel": attempt?.cancel(); attempt = null; return { ok: true };
       case "gh.logout": attempt?.cancel(); attempt = null; await ghLogout(home); return { ok: true };
       case "git.identity": await setGitIdentity(home, String(req.name ?? ""), String(req.email ?? "")); return { ok: true };
+      case "cred.apply": {
+        try { return { ok: true, ...applyCredentialEnv(home, req.env && typeof req.env === "object" ? req.env : {}) }; }
+        catch (e) { return { ok: false, error: e instanceof Error ? e.message : "failed" }; } // never echo values
+      }
       default: return { error: "unknown op" };
     }
   }

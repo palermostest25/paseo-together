@@ -91,6 +91,30 @@ CREATE TABLE app_tokens (
 CREATE INDEX app_tokens_user ON app_tokens(user_id);
 `,
   },
+  {
+    version: 3,
+    name: "team_credentials",
+    sql: `
+-- Shared provider logins (e.g. a Claude subscription token) that administrators hand out. Only metadata lives here;
+-- the secret itself is in a 0600 file in the gateway's private credentials directory (see vault.ts) and is never returned by any API.
+CREATE TABLE credentials (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  kind TEXT NOT NULL CHECK (kind IN ('claude_token','anthropic_api_key')),
+  hint TEXT NOT NULL,
+  everyone INTEGER NOT NULL DEFAULT 0,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE credential_grants (
+  credential_id INTEGER NOT NULL REFERENCES credentials(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (credential_id, user_id)
+);
+CREATE INDEX credential_grants_user ON credential_grants(user_id);
+`,
+  },
 ];
 
 export function openDb(path: string): DB {

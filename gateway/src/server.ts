@@ -6,12 +6,16 @@ import { readFileSync, realpathSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDb } from "./db.ts";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { Store, USERNAME_RE, type SessionRow, type UserRow } from "./store.ts";
 import { getDummyHash, hashPassword, safeEqual, validatePasswordPolicy, verifyPassword } from "./crypto.ts";
 import { can, type Action, type Principal, type SpaceInfo, type SpaceRole } from "./policy.ts";
 import { FailureLimiter } from "./ratelimit.ts";
 import { BackendRegistry, ProvisionQueue } from "./backends.ts";
 import { WorkerHub } from "./workerctl.ts";
+import { CredentialVault } from "./vault.ts";
+import { CredentialService, hintOf, validateSecret } from "./credentials.ts";
 import { LiveRegistry, isBlockedBackendPath, isSafeRequestTarget, hintFor, proxyHttp, proxyWebSocket, rejectWebSocket } from "./proxy.ts";
 
 export interface GatewayConfig {
@@ -29,6 +33,8 @@ export interface GatewayConfig {
   queueDir: string;
   portalDir?: string;
   sweepIntervalMs?: number;
+  credentialsDir?: string; // private directory for team-credential secrets (default: <db dir>/credentials)
+  credentialSyncMs?: number;
 }
 
 export function configFromEnv(env = process.env): GatewayConfig {
@@ -48,6 +54,7 @@ export function configFromEnv(env = process.env): GatewayConfig {
     secretsRoot: env.PT_SECRETS_ROOT ?? "/var/lib/paseo-together/secrets",
     controlSocket: env.PT_CONTROL_SOCKET ?? "/run/paseo-together/gateway-control.sock",
     queueDir: env.PT_QUEUE_DIR ?? "/var/lib/paseo-together/provision-queue",
+    credentialsDir: env.PT_CREDENTIALS_DIR ?? join(env.PT_DB ? dirname(env.PT_DB) : state, "credentials"),
   };
 }
 
@@ -88,6 +95,10 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
   const registry = new BackendRegistry(config.backendsFile, config.secretsRoot);
   const queue = new ProvisionQueue(config.queueDir);
   const hub = new WorkerHub(config.controlSocket, (ref) => { const b = registry.resolve(ref); return b ? registry.secret(b) : null; });
+  const vault = new CredentialVault(config.credentialsDir ?? (config.dbPath === ":memory:" ? mkdtempSync(join(tmpdir(), "pt-vault-")) : join(dirname(config.dbPath), "credentials")));
+  const creds = new CredentialService(store, vault, hub);
+  hub.onConnect((ref) => void creds.syncRef(ref));
+  const settle = (p: Promise<unknown>, ms = 4000) => Promise.race([p, new Promise((r) => setTimeout(r, ms))]);
   const loginIpLimiter = new FailureLimiter(30, 15 * 60_000, 15 * 60_000);
   const loginUserLimiter = new FailureLimiter(6, 15 * 60_000, 15 * 60_000);
   const tokenFailLimiter = new FailureLimiter(60, 15 * 60_000, 15 * 60_000);
@@ -303,6 +314,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
         user: { id: a.user.id, username: a.user.username, displayName: a.user.displayName, role: a.user.role },
         csrf: a.session.csrfToken,
         mustChangePassword: a.user.mustChangePassword,
+        sharedLogins: store.credentialsForUser(a.user.id).map((c) => ({ name: c.name, kind: c.kind })),
         spaces,
       });
     }
@@ -447,6 +459,67 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
       if (method === "GET" && path === "/admin/users") {
         const act = store.userActivity();
         return sendJson(res, 200, { users: store.listUsers().map((u) => ({ id: u.id, username: u.username, displayName: u.displayName, role: u.role, disabled: u.disabled, mustChangePassword: u.mustChangePassword, lastSeenAt: act.get(u.id)?.lastSeenAt ?? null, openSessions: act.get(u.id)?.openSessions ?? 0 })) });
+      }
+      // ---- shared provider logins: admins decide who gets what; secrets are write-only ----
+      if (path === "/admin/credentials" || /^\/admin\/credentials\/\d+$/.test(path)) {
+        const idm = /^\/admin\/credentials\/(\d+)$/.exec(path);
+        const view = (c: ReturnType<typeof store.listCredentials>[number]) => ({ id: c.id, name: c.name, kind: c.kind, hint: c.hint, everyone: c.everyone, userIds: c.userIds, delivery: creds.delivery(c) });
+        const userIdsFrom = (v: unknown): number[] => {
+          if (v === undefined) return [];
+          if (!Array.isArray(v) || v.length > 500) throw new HttpError(400, "Bad list of people.");
+          const out: number[] = [];
+          for (const x of v) { if (!Number.isInteger(x) || !store.getUser(x as number)) throw new HttpError(400, "Unknown person in the list."); out.push(x as number); }
+          return out;
+        };
+        const nameFrom = (v: unknown): string => {
+          const n = typeof v === "string" ? v.trim() : "";
+          if (n.length < 1 || n.length > 40 || /[\u0000-\u001f\u007f]/.test(n)) throw new HttpError(400, "Give it a name of 1-40 characters.");
+          return n;
+        };
+        if (!idm && method === "GET") return sendJson(res, 200, { credentials: store.listCredentials().map(view) });
+        if (!idm && method === "POST") {
+          const b = await readJson(req);
+          const kind = b.kind === "claude_token" || b.kind === "anthropic_api_key" ? b.kind : null;
+          if (!kind) throw new HttpError(400, "Choose what kind of login this is.");
+          const name = nameFrom(b.name);
+          if (store.listCredentials().some((c) => c.name.toLowerCase() === name.toLowerCase())) throw new HttpError(409, "A shared login with that name already exists.");
+          const v = validateSecret(kind, b.secret);
+          if ("error" in v) throw new HttpError(400, v.error);
+          const row = store.createCredential({ name, kind, hint: hintOf(v.secret), everyone: b.everyone === true, userIds: userIdsFrom(b.userIds), createdBy: a.user.id });
+          try { vault.write(row.id, v.secret); } catch { store.deleteCredential(row.id); throw new HttpError(500, "Could not store the secret."); }
+          store.audit(a.user.id, "credential.created", name, ip, { kind, everyone: row.everyone, people: row.userIds.length });
+          await settle(creds.syncAll());
+          return sendJson(res, 201, { credential: view(store.getCredential(row.id)!) });
+        }
+        const cred = idm ? store.getCredential(Number(idm[1])) : null;
+        if (idm && !cred) throw new HttpError(404, "No such shared login.");
+        if (idm && cred && method === "PUT") {
+          const b = await readJson(req);
+          const patch: { name?: string; everyone?: boolean; userIds?: number[]; hint?: string } = {};
+          if (b.name !== undefined) {
+            patch.name = nameFrom(b.name);
+            if (store.listCredentials().some((c) => c.id !== cred.id && c.name.toLowerCase() === patch.name!.toLowerCase())) throw new HttpError(409, "A shared login with that name already exists.");
+          }
+          if (b.everyone !== undefined) patch.everyone = b.everyone === true;
+          if (b.userIds !== undefined) patch.userIds = userIdsFrom(b.userIds);
+          let rotated = false;
+          if (b.secret !== undefined && b.secret !== "") {
+            const v = validateSecret(cred.kind, b.secret);
+            if ("error" in v) throw new HttpError(400, v.error);
+            vault.write(cred.id, v.secret); patch.hint = hintOf(v.secret); rotated = true;
+          }
+          store.updateCredential(cred.id, patch);
+          store.audit(a.user.id, "credential.updated", patch.name ?? cred.name, ip, { rotated, everyone: patch.everyone ?? cred.everyone, people: (patch.userIds ?? cred.userIds).length });
+          await settle(creds.syncAll());
+          return sendJson(res, 200, { credential: view(store.getCredential(cred.id)!) });
+        }
+        if (idm && cred && method === "DELETE") {
+          store.deleteCredential(cred.id); vault.remove(cred.id);
+          store.audit(a.user.id, "credential.deleted", cred.name, ip, { kind: cred.kind });
+          await settle(creds.syncAll());
+          return sendJson(res, 200, { ok: true });
+        }
+        throw new HttpError(405, "Method not allowed.");
       }
       if (method === "GET" && path === "/admin/audit") return sendJson(res, 200, { events: store.recentAudit(200) });
       if (method === "POST" && path === "/admin/users") {
@@ -657,6 +730,8 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
   }
   const sweeper = setInterval(sweep, config.sweepIntervalMs ?? 5000);
   sweeper.unref();
+  const credTimer = setInterval(() => void creds.syncAll(), config.credentialSyncMs ?? 300_000);
+  credTimer.unref();
 
   return {
     server,
@@ -674,6 +749,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
     close: () =>
       new Promise((resolve) => {
         clearInterval(sweeper);
+        clearInterval(credTimer);
         hub.close();
         live.closeWhere(() => true, "shutdown");
         server.close(() => resolve());

@@ -16,6 +16,7 @@ export class WorkerHub {
   private readonly server: net.Server;
   private readonly socketPath: string;
   private readonly secretFor: (ref: string) => string | null;
+  private connectListener: ((ref: string) => void) | null = null;
 
   constructor(socketPath: string, secretFor: (ref: string) => string | null) {
     this.socketPath = socketPath;
@@ -33,6 +34,10 @@ export class WorkerHub {
     for (const s of this.conns.values()) s.destroy();
     this.server.close();
     rmSync(this.socketPath, { force: true });
+  }
+  /** Called (after authentication) every time a worker connects, e.g. to push current credentials to it. */
+  onConnect(fn: (ref: string) => void): void {
+    this.connectListener = fn;
   }
   isConnected(ref: string): boolean {
     return this.conns.has(ref);
@@ -65,6 +70,7 @@ export class WorkerHub {
           this.conns.get(ref)?.destroy(); // newest connection wins
           this.conns.set(ref, sock);
           sock.write(JSON.stringify({ t: "ready" }) + "\n");
+          try { this.connectListener?.(claimed); } catch { /* a listener bug must not drop the worker */ }
         } else if (typeof msg.id === "string") {
           const p = this.pending.get(`${ref}:${msg.id}`); // replies are scoped to the authenticated ref
           if (p) { clearTimeout(p.timer); this.pending.delete(`${ref}:${msg.id}`); p.resolve((msg.result ?? {}) as Record<string, unknown>); }

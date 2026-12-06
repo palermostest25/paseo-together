@@ -19,6 +19,17 @@ export interface SpaceRow {
   backendRef: string;
   archived: boolean;
 }
+export type CredentialKind = "claude_token" | "anthropic_api_key";
+export interface CredentialRow {
+  id: number;
+  name: string;
+  kind: CredentialKind;
+  hint: string;
+  everyone: boolean;
+  userIds: number[];
+  createdAt: number;
+  updatedAt: number;
+}
 export interface SessionRow {
   id: number;
   userId: number;
@@ -134,6 +145,53 @@ export class Store {
   }
   adminCount(): number {
     return (this.db.prepare("SELECT COUNT(*) AS c FROM users WHERE role='admin' AND disabled=0").get() as { c: number }).c;
+  }
+
+  // ---- team credentials (metadata only; secrets live in the vault) ----
+  private credentialFrom(r: Row): CredentialRow {
+    const users = (this.db.prepare("SELECT user_id FROM credential_grants WHERE credential_id = ? ORDER BY user_id").all(r.id as number) as { user_id: number }[]).map((x) => x.user_id);
+    return { id: r.id as number, name: r.name as string, kind: r.kind as CredentialKind, hint: r.hint as string, everyone: r.everyone === 1, userIds: users, createdAt: r.created_at as number, updatedAt: r.updated_at as number };
+  }
+  listCredentials(): CredentialRow[] {
+    return (this.db.prepare("SELECT * FROM credentials ORDER BY id").all() as Row[]).map((r) => this.credentialFrom(r));
+  }
+  getCredential(id: number): CredentialRow | null {
+    const r = this.db.prepare("SELECT * FROM credentials WHERE id = ?").get(id) as Row | undefined;
+    return r ? this.credentialFrom(r) : null;
+  }
+  createCredential(input: { name: string; kind: CredentialKind; hint: string; everyone: boolean; userIds: number[]; createdBy: number }): CredentialRow {
+    return this.tx(() => {
+      const t = this.now();
+      const res = this.db.prepare("INSERT INTO credentials (name, kind, hint, everyone, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?)").run(input.name, input.kind, input.hint, input.everyone ? 1 : 0, input.createdBy, t, t);
+      const id = Number(res.lastInsertRowid);
+      this.setCredentialGrants(id, input.userIds);
+      return this.getCredential(id)!;
+    });
+  }
+  updateCredential(id: number, patch: { name?: string; hint?: string; everyone?: boolean; userIds?: number[] }): void {
+    this.tx(() => {
+      const t = this.now();
+      if (patch.name !== undefined) this.db.prepare("UPDATE credentials SET name = ?, updated_at = ? WHERE id = ?").run(patch.name, t, id);
+      if (patch.hint !== undefined) this.db.prepare("UPDATE credentials SET hint = ?, updated_at = ? WHERE id = ?").run(patch.hint, t, id);
+      if (patch.everyone !== undefined) this.db.prepare("UPDATE credentials SET everyone = ?, updated_at = ? WHERE id = ?").run(patch.everyone ? 1 : 0, t, id);
+      if (patch.userIds !== undefined) this.setCredentialGrants(id, patch.userIds);
+    });
+  }
+  private setCredentialGrants(id: number, userIds: number[]): void {
+    this.db.prepare("DELETE FROM credential_grants WHERE credential_id = ?").run(id);
+    for (const u of new Set(userIds)) if (this.getUser(u)) this.db.prepare("INSERT INTO credential_grants (credential_id, user_id) VALUES (?,?)").run(id, u);
+  }
+  deleteCredential(id: number): void {
+    this.db.prepare("DELETE FROM credentials WHERE id = ?").run(id);
+  }
+  /** Credentials a person may use: everything marked for everyone plus anything granted to them. Oldest first. */
+  credentialsForUser(userId: number): CredentialRow[] {
+    const rows = this.db.prepare("SELECT c.* FROM credentials c WHERE c.everyone = 1 OR EXISTS (SELECT 1 FROM credential_grants g WHERE g.credential_id = c.id AND g.user_id = ?) ORDER BY c.id").all(userId) as Row[];
+    return rows.map((r) => this.credentialFrom(r));
+  }
+  /** Every live space and who owns it (a space receives its OWNER's credentials). */
+  listLiveSpaces(): { id: number; ownerUserId: number; backendRef: string }[] {
+    return (this.db.prepare("SELECT id, owner_user_id, backend_ref FROM spaces WHERE archived = 0").all() as Row[]).map((r) => ({ id: r.id as number, ownerUserId: r.owner_user_id as number, backendRef: r.backend_ref as string }));
   }
 
   // ---- sessions ----

@@ -48,7 +48,8 @@ test("stock Paseo web UI connects through the gateway after sign-in with no manu
     assert.ok(await p.evaluate(() => !!document.querySelector('a[href="/_pt/"]')), "the portal edge tab is present");
     // sign-out must leave nothing of this user's Paseo state in the browser (shared computers)
     await p.goto(base + "/_pt/"); await p.waitForSelector("aside >> text=Sign out"); await p.click("aside >> text=Sign out"); await p.waitForSelector("#u");
-    assert.equal(await p.evaluate(() => localStorage.length), 0, "browser storage is cleared on sign-out");
+    assert.equal(await p.evaluate(() => localStorage.getItem("@paseo:daemon-registry")), null, "the host list is cleared on sign-out");
+    assert.ok(await p.evaluate(() => Object.keys(localStorage).every((k) => ["@paseo:app-settings", "@paseo:settings", "@paseo:settings-migrations", "@paseo:onboarding", "@paseo:changes-preferences", "@paseo:keyboard-shortcut-overrides", "@paseo:preferred-editor", "@paseo:sidebar-callout-dismissals", "@paseo:client-id-v1"].includes(k))), "only personal preferences remain");
   } finally {
     await browser?.close().catch(() => {}); await gwRef.close?.().catch(() => {});
     try { process.kill(-w.pid!, "SIGTERM"); } catch { /* gone */ }

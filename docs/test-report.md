@@ -1,14 +1,14 @@
-# Test report — v0.2.0
+# Test report — v0.3.0
 
 Environment: Debian 13 LXC, Node 22.23, **Paseo 0.19.2 (real daemons)**, run as an unprivileged user **without root/sudo or systemd access** (a real headless Chromium was used for the browser checks).
-Automated: **58 tests pass, 0 fail**, plus 1 optional real-browser test (`npm run typecheck && npm test && npm run test:integration`; `PT_E2E_TOOLS=… npm run test:e2e`).
+Automated: **65 tests pass, 0 fail**, plus 1 optional real-browser test (`npm run typecheck && npm test && npm run test:integration`; `PT_E2E_TOOLS=… npm run test:e2e`).
 
 | Suite | Tests | What it covers |
 |---|---|---|
-| `gateway/test` | 33 | policy, connection-hint rewrite, trusted-proxy IP handling, two-administrator promote/demote with last-admin guard, scrypt, tokens, rate limiter, login/logout, concurrent sessions, CSRF, origin/host checks, header stripping + secret injection, ACLs, share/unshare with live-WebSocket cut, sweeper, expiry, password change, forced change, disable user, audit hygiene |
-| `worker/test` | 10 | env allow-list, forced daemon config, device-flow parser, GitHub identity isolation (fake `gh`; real `gh` with an empty config dir), provisioner validation (hostile input), EPIPE crash regression |
-| `tests/integration` | 10 | **real Paseo 0.19.2** daemons launched by our worker behind the real gateway; Paseo's own client library connecting through the gateway without any daemon password; **the same client library used as a native app with only an app password (no cookie/Origin), incl. "password required"/"incorrect password" errors**; Sam's project absent from Jay's daemon; worker↔hub HMAC control channel incl. impostors; killing one backend doesn't affect another |
-| `tests/ui` | 5 | `portal.js` executed in **jsdom** against the real gateway: sign-in error/success, admin vs member nav, sign-out, shared space + invite (XSS-safe), app password create/revoke, add a second administrator end-to-end, no inline styles |
+| `gateway/test` | 34 | policy, **shared logins (admin-only, write-only secrets, per-person delivery via a fake worker on the real control hub, live revoke/rotate/delete, late-connecting workers, storage permissions, no secret in audit)**, connection-hint rewrite, trusted-proxy IP handling, two-administrator promote/demote with last-admin guard, scrypt, tokens, rate limiter, login/logout, concurrent sessions, CSRF, origin/host checks, header stripping + secret injection, ACLs, share/unshare with live-WebSocket cut, sweeper, expiry, password change, forced change, disable user, audit hygiene |
+| `worker/test` | 14 | env allow-list, forced daemon config, **credential delivery (merge/preserve/revoke/idempotent/0600, hostile input rejected and never echoed, corrupt user file untouched)**, device-flow parser, GitHub identity isolation (fake `gh`; real `gh` with an empty config dir), provisioner validation (hostile input), EPIPE crash regression |
+| `tests/integration` | 11 | **real Paseo 0.19.2** daemons launched by our worker behind the real gateway; Paseo's own client library connecting through the gateway without any daemon password; **the same client library used as a native app with only an app password (no cookie/Origin), incl. "password required"/"incorrect password" errors**; Sam's project absent from Jay's daemon; worker↔hub HMAC control channel incl. impostors; killing one backend doesn't affect another; **shared login delivered by the real worker into only the target user's home and the real `claude` binary then reports `authMethod: oauth_token` (fake token), logged out again after revoke** |
+| `tests/ui` | 6 | `portal.js` executed in **jsdom** against the real gateway: sign-in error/success, admin vs member nav, sign-out, shared space + invite (XSS-safe), app password create/revoke, add a second administrator end-to-end, shared logins add/see/remove, no inline styles |
 | `tests/e2e` | 1 (optional) | **real Chromium + real Paseo daemon + the stock Paseo web UI** through the gateway: sign in, land in the workspace, host auto-registered, no credential in browser storage, portal edge tab present. Verified to fail without the connection-hint fix |
 
 Also done by hand with real Chromium: screenshots of every portal screen at desktop and phone sizes, dark and light (layout, wrapping, focus ring, dialogs).
@@ -21,6 +21,9 @@ Also done by hand with real Chromium: screenshots of every portal screen at desk
 0d. **(v0.2.0)** My own jsdom tests had a false pass: synthetic `Event("click")` does not submit forms in jsdom, so confirm dialogs were never exercised. Helpers now use real `MouseEvent`s and assert outcomes, not dialog text.
 
 0e. **(found by a real browser, v0.2.0)** Switching between a private and a shared space kept the first daemon's identity in the browser's stored host entry (and a previous user's cached state would survive on a shared browser). The portal now clears the app's browser storage on sign-in/sign-out/space switch; covered by the real-browser test.
+
+0f. **(v0.3.0)** My storage clean-up wiped Paseo's personal preferences too, so setup screens could return at every sign-in. It now keeps an explicit allow-list of preference keys and clears the rest.
+**Shared Claude logins: what is and is not verified.** Verified: the mechanism with the real `claude` binary (a token in `~/.claude/settings.json` is used for requests: fake tokens get "401 OAuth access token is invalid" instead of "Not logged in"), the real worker, the real control hub, the admin API and UI. **Not verified: a real subscription token on a real host through the stock Paseo UI**, and that Paseo's provider status page reflects it.
 
 ## Bugs found by these tests and fixed before release
 1. **Worker crash on `EPIPE`** (found by an intermittent integration failure, ~1 run in 5): a child (`gh`) exiting before reading stdin raised an unhandled stream error that killed the worker and orphaned its control connection. Fixed; deterministic regression test fails 3/3 without the fix.

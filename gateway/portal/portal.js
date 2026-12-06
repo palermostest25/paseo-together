@@ -59,11 +59,17 @@
     return n + " " + best[0] + (n === 1 ? "" : "s") + " ago";
   }
 
-  // The Paseo web UI keeps its host list and caches in this origin's browser storage, keyed by daemon identity. Clear it on
-  // sign-out (so the next person on a shared browser never sees the previous user's cache) and when switching spaces (a
-  // different daemon must not inherit another space's identity). Paseo re-registers itself automatically on the next load.
+  // The Paseo web UI keeps its host list and caches in this origin's browser storage, keyed by daemon identity. Clear those on
+  // sign-in, sign-out and space switches, so the next person on a shared browser never sees the previous user's cache and each space
+  // gets its own identity. Personal preferences (theme, setup progress, shortcuts) are kept. Anything not on the keep-list is cleared.
+  // Paseo re-registers itself automatically on the next load.
+  const KEEP = new Set(["@paseo:app-settings", "@paseo:settings", "@paseo:settings-migrations", "@paseo:onboarding", "@paseo:changes-preferences",
+    "@paseo:keyboard-shortcut-overrides", "@paseo:preferred-editor", "@paseo:sidebar-callout-dismissals", "@paseo:client-id-v1"]);
   async function wipeAppStorage() {
-    try { localStorage.clear(); sessionStorage.clear(); } catch { /* storage unavailable */ }
+    try {
+      for (const k of Object.keys(localStorage)) if (!KEEP.has(k)) localStorage.removeItem(k);
+      sessionStorage.clear();
+    } catch { /* storage unavailable */ }
     try { if (window.indexedDB && indexedDB.databases) for (const d of await indexedDB.databases()) if (d.name) indexedDB.deleteDatabase(d.name); } catch { /* best effort */ }
     try { if (window.caches) for (const k of await caches.keys()) await caches.delete(k); } catch { /* best effort */ }
   }
@@ -329,7 +335,9 @@
     const n = el("input", { name: "next", type: "password", autocomplete: "new-password", required: true, minlength: 12 });
     const sessList = el("div", { class: "card" }, sessions.map((s) => el("div", { class: "item" },
       el("div", { class: "grow" }, el("div", { class: "title" }, deviceName(s.userAgent), s.current ? el("span", { class: "pill green" }, "This device") : null), el("div", { class: "sub" }, "Last active " + ago(s.lastSeenAt))))));
+    const logins = me.sharedLogins || [];
     return [head("Account", "@" + me.user.username + (me.user.role === "admin" ? " · administrator" : "")),
+      el("div", { class: "section" }, el("h2", {}, "Logins from your team"), el("div", { class: "card" }, logins.length ? logins.map((l) => el("div", { class: "item" }, el("div", { class: "grow" }, el("div", { class: "title" }, l.name, el("span", { class: "pill green" }, "Active")), el("div", { class: "sub" }, (KIND_LABEL[l.kind] || l.kind) + ": available in your private space. You do not need to log in.")))) : [el("div", { class: "empty" }, "None. Run claude inside Paseo to log in yourself, or ask an administrator to share one.")])),
       el("div", { class: "section" }, el("h2", {}, "Password"), el("form", { class: "card pad", onsubmit: act(async () => {
         const r = await api("POST", "/password", { current: c.value, next: n.value }); c.value = n.value = "";
         toast("Password changed" + (r.revokedOtherSessions ? ". Signed out of " + r.revokedOtherSessions + " other device(s)" : ""));
@@ -354,7 +362,7 @@
     "user.created": "created account", "user.promoted": "made administrator", "user.demoted": "made member", "user.disable": "disabled account", "user.enable": "enabled account",
     "user.reset-password": "reset password for", "user.revoke-sessions": "signed out everywhere", "space.created": "created space", "space.archived": "archived space",
     "space.member_added": "shared a space with", "space.member_removed": "removed from a space", "apptoken.created": "created an app password", "apptoken.revoked": "revoked an app password",
-    "github.login.start": "started GitHub sign-in", "github.logout": "disconnected GitHub", "github.identity": "set commit author", "sessions.revoke_others": "signed out other devices",
+    "credential.created": "added shared login", "credential.updated": "changed shared login", "credential.deleted": "removed shared login", "github.login.start": "started GitHub sign-in", "github.logout": "disconnected GitHub", "github.identity": "set commit author", "sessions.revoke_others": "signed out other devices",
   };
   function randomPassphrase() {
     const a = new Uint8Array(12); crypto.getRandomValues(a);
@@ -417,6 +425,71 @@
       run: (v) => api("POST", "/admin/users", { username: v.username.trim().toLowerCase(), displayName: v.displayName.trim() || undefined, password: v.password, role: v.role }),
     }).then((v) => { if (v) { handover = { title: "Account created", username: v.username.trim().toLowerCase(), password: v.password }; toast("User created"); return render(); } });
   }
+
+  // ---------- admin: shared logins ----------
+  const KIND_LABEL = { claude_token: "Claude subscription", anthropic_api_key: "Anthropic API key" };
+  function loginDialog(existing, users, done) {
+    const dlg = el("dialog"); const err = el("p", { class: "err", role: "alert" });
+    const close = () => { if (dlg.open) dlg.close(); dlg.remove(); };
+    const name = el("input", { name: "name", placeholder: "e.g. Team Claude", maxlength: 40, required: true, value: existing ? existing.name : "", autocomplete: "off" });
+    const kind = el("select", { name: "kind", disabled: !!existing }, el("option", { value: "claude_token" }, "Claude subscription token"), el("option", { value: "anthropic_api_key" }, "Anthropic API key"));
+    if (existing) kind.value = existing.kind;
+    const secret = el("input", { name: "secret", type: "password", autocomplete: "off", autocapitalize: "none", spellcheck: "false", required: !existing, placeholder: existing ? "Leave empty to keep the current one" : "sk-ant-…" });
+    const hint = el("p", { class: "field-hint" });
+    const setHint = () => { hint.textContent = kind.value === "claude_token" ? "On any computer signed in to Claude Code with your subscription, run: claude setup-token. Paste the token it prints." : "From the Anthropic Console. Usage is billed to that account."; };
+    kind.addEventListener("change", setHint); setHint();
+    const everyone = el("input", { type: "radio", name: "who", value: "everyone", checked: existing ? existing.everyone : true });
+    const chosen = el("input", { type: "radio", name: "who", value: "chosen", checked: existing ? !existing.everyone : false });
+    const boxes = users.filter((u) => !u.disabled).map((u) => ({ u, box: el("input", { type: "checkbox", value: String(u.id), checked: !!existing && existing.userIds.includes(u.id) }) }));
+    const list = el("div", { class: "checks" }, boxes.map(({ u, box }) => el("label", { class: "check" }, box, el("span", {}, u.displayName, el("span", { class: "muted small" }, " @" + u.username)))));
+    const sync = () => list.classList.toggle("hidden", !chosen.checked);
+    everyone.addEventListener("change", sync); chosen.addEventListener("change", sync); sync();
+    const form = el("form", { onsubmit: act(async () => {
+      const body = { name: name.value, everyone: everyone.checked, userIds: boxes.filter((b) => b.box.checked).map((b) => b.u.id) };
+      if (!existing) { body.kind = kind.value; body.secret = secret.value; } else if (secret.value) body.secret = secret.value;
+      await api(existing ? "PUT" : "POST", "/admin/credentials" + (existing ? "/" + existing.id : ""), body);
+      secret.value = ""; close(); toast(existing ? "Saved" : "Login added"); done();
+    }, err) },
+      el("h3", {}, existing ? "Edit shared login" : "Add a shared login"),
+      el("p", {}, "It is delivered to each person's private environment automatically. Nobody has to log in."),
+      el("label", {}, "Name"), name,
+      existing ? null : [el("label", {}, "Type"), kind],
+      el("label", {}, existing ? "Replace token or key (optional)" : "Token or key"), secret, hint,
+      el("label", {}, "Who can use it"),
+      el("div", { class: "radios" }, el("label", { class: "check" }, everyone, el("span", {}, "Everyone, including people added later")), el("label", { class: "check" }, chosen, el("span", {}, "Only people I choose"))),
+      list, err,
+      el("div", { class: "foot" }, el("button", { type: "button", class: "btn", onclick: close }, "Cancel"), el("button", { type: "submit", class: "btn primary" }, existing ? "Save" : "Add login")));
+    dlg.append(el("div", { class: "dlg" }, form));
+    dlg.addEventListener("cancel", (ev) => { ev.preventDefault(); close(); });
+    document.body.append(dlg); dlg.showModal(); name.focus();
+  }
+  async function adminLogins(content) {
+    const [{ credentials }, { users }] = await Promise.all([api("GET", "/admin/credentials"), api("GET", "/admin/users")]);
+    const byId = new Map(users.map((u) => [u.id, u]));
+    const rows = credentials.map((c) => {
+      const err = el("p", { class: "err", role: "alert" });
+      const d = c.delivery; const total = d.ok + d.pending + d.failed;
+      const who = c.everyone ? "Everyone" : c.userIds.length ? c.userIds.map((id) => (byId.get(id) ? "@" + byId.get(id).username : "")).filter(Boolean).join(", ") : "Nobody yet";
+      return el("div", { class: "item" },
+        el("div", { class: "grow" },
+          el("div", { class: "title" }, c.name, el("span", { class: "pill" }, KIND_LABEL[c.kind] || c.kind), el("span", { class: "pill " + (c.everyone ? "green" : "") }, c.everyone ? "Everyone" : c.userIds.length + (c.userIds.length === 1 ? " person" : " people")),
+            d.failed ? el("span", { class: "pill red" }, "Problem in " + d.failed) : total && d.ok === total ? el("span", { class: "pill green" }, "Active in " + d.ok) : total ? el("span", { class: "pill amber" }, "Waiting: " + (d.pending) + " of " + total) : null),
+          el("div", { class: "sub" }, who + " · ", el("span", { class: "mono" }, c.hint)), err),
+        el("div", { class: "acts" },
+          el("button", { class: "btn sm", onclick: () => loginDialog(c, users, () => render()) }, "Edit"),
+          el("button", { class: "btn sm danger", onclick: act(async () => {
+            if (!(await confirmAsk("Remove \"" + c.name + "\"?", "It is taken away from everyone straight away: their next Claude session will not have it. If anyone should no longer be able to use this token, also revoke it in your Claude account, because people who had it could have copied it.", "Remove"))) return;
+            await api("DELETE", "/admin/credentials/" + c.id); toast("Removed"); await render();
+          }, err) }, "Remove")));
+    });
+    const add = el("button", { class: "btn primary", onclick: () => loginDialog(null, users, () => render()) }, "Add login");
+    content.push(head("Admin", "Share a Claude login so nobody has to sign in to Claude themselves.", add),
+      credentials.length ? el("div", { class: "card" }, rows) : el("div", { class: "card pad" },
+        el("strong", {}, "No shared logins yet"),
+        el("ol", { class: "steps" }, el("li", {}, "On any computer where Claude Code is signed in with your subscription, run ", el("b", {}, "claude setup-token"), "."), el("li", {}, "Copy the token it prints (it starts with ", el("b", {}, "sk-ant-"), ")."), el("li", {}, "Choose ", el("b", {}, "Add login"), ", paste it, and pick who can use it."))),
+      el("p", { class: "field-hint" }, "People you give a login to can use it from inside their own environment, so treat it like sharing the password. To cut someone off, remove their access and replace the token. A shared space uses its creator's logins."));
+  }
+
   async function adminActivity(content) {
     const { events } = await api("GET", "/admin/audit");
     content.push(head("Admin", "Recent account activity"), el("div", { class: "card log" }, events.length ? events.map((e) => el("div", { class: "item" },
@@ -425,8 +498,9 @@
   }
   async function adminPage(sub) {
     const content = [];
-    const tabs = el("div", { class: "tabs" }, el("a", { href: "#/admin", ...(sub !== "activity" ? { "aria-current": "page" } : {}) }, "People"), el("a", { href: "#/admin/activity", ...(sub === "activity" ? { "aria-current": "page" } : {}) }, "Activity"));
-    if (sub === "activity") await adminActivity(content); else await adminUsers(content);
+    const cur = (k) => (sub === k || (k === "people" && sub !== "activity" && sub !== "logins") ? { "aria-current": "page" } : {});
+    const tabs = el("div", { class: "tabs" }, el("a", { href: "#/admin", ...cur("people") }, "People"), el("a", { href: "#/admin/logins", ...cur("logins") }, "Shared logins"), el("a", { href: "#/admin/activity", ...cur("activity") }, "Activity"));
+    if (sub === "activity") await adminActivity(content); else if (sub === "logins") await adminLogins(content); else await adminUsers(content);
     return [content[0], tabs, ...content.slice(1)];
   }
 

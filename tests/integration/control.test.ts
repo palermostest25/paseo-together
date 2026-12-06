@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHmac } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, existsSync, readFileSync, openSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -77,4 +78,29 @@ test("an impostor cannot register as a backend: wrong secret, another backend's 
   assert.equal(await rawConnect((_n, s) => s.write("not json\n")), "closed");
   assert.equal(await rawConnect((_n, s) => s.write(JSON.stringify({ ref: "../../etc", proof: "" }) + "\n")), "closed");
   assert.ok(hub.isConnected(REFS[0]!), "legit worker unaffected");
+});
+
+const FAKE_TOKEN = "sk-ant-oat01-" + "Z9".repeat(30);
+const claudeStatus = (home: string) => {
+  const run = () => execFileSync("claude", ["auth", "status"], { env: { PATH: process.env.PATH ?? "", HOME: home }, encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "ignore"] });
+  let out: string;
+  try { out = run(); } catch (e) { out = String((e as { stdout?: string }).stdout ?? ""); } // exits non-zero when logged out, but still prints the status
+  try { return JSON.parse(out) as { loggedIn: boolean; authMethod: string }; } catch { return null; }
+};
+test("shared login: real worker writes it into ONLY that user's Claude settings, the real `claude` then reports logged in, and revoking logs it out", async (t) => {
+  const homeA = join(dir, "backends", REFS[0]!, "home"), homeB = join(dir, "backends", REFS[1]!, "home");
+  const r = await hub.call(REFS[0]!, { op: "cred.apply", env: { CLAUDE_CODE_OAUTH_TOKEN: FAKE_TOKEN } });
+  assert.deepEqual(r, { ok: true, applied: ["CLAUDE_CODE_OAUTH_TOKEN"], removed: [] });
+  assert.equal(JSON.parse(readFileSync(join(homeA, ".claude/settings.json"), "utf8")).env.CLAUDE_CODE_OAUTH_TOKEN, FAKE_TOKEN);
+  assert.ok(!existsSync(join(homeB, ".claude/settings.json")), "the other user's home is untouched");
+  const st = claudeStatus(homeA);
+  if (st) { assert.equal(st.loggedIn, true); assert.equal(st.authMethod, "oauth_token"); assert.equal(claudeStatus(homeB)?.loggedIn, false, "the other user is still logged out"); }
+  else t.diagnostic("claude CLI not available: skipped the real-CLI check");
+  assert.deepEqual(await hub.call(REFS[0]!, { op: "cred.apply", env: {} }), { ok: true, applied: [], removed: ["CLAUDE_CODE_OAUTH_TOKEN"] });
+  if (st) assert.equal(claudeStatus(homeA)?.loggedIn, false, "revoked");
+  // the worker refuses anything but the two known credential variables
+  for (const env of [{ PATH: "/tmp/evil" }, { LD_PRELOAD: "/tmp/x.so" }, { CLAUDE_CODE_OAUTH_TOKEN: "short" }]) {
+    const bad = await hub.call(REFS[1]!, { op: "cred.apply", env });
+    assert.equal(bad.ok, false); assert.ok(!JSON.stringify(bad).includes("evil"));
+  }
 });

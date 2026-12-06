@@ -143,3 +143,11 @@ dialog .foot .btn, dialog form .foot .btn { margin-top: 0; }
 .mtop { display: none; align-items: center; justify-content: space-between; padding: calc(10px + env(safe-area-inset-top)) 16px 0; }
 .mtop .brand { padding: 0; }
 @media (prefers-reduced-motion: no-preference) { .toast { animation: tin .18s ease-out; } @keyframes tin { from { opacity: 0; transform: translateY(6px); } } }
+
+/* ---------- shared-login dialog ---------- */
+.checks { display: flex; flex-direction: column; gap: 2px; margin-top: 8px; max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px; background: var(--s0); }
+.radios { display: flex; flex-direction: column; gap: 4px; }
+label.check { display: flex; align-items: center; gap: 10px; margin: 0; padding: 7px 8px; border-radius: 6px; color: var(--fg); font-size: 14px; cursor: pointer; }
+label.check:hover { background: var(--s2); }
+label.check input { width: 18px; min-height: 18px; height: 18px; margin: 0; padding: 0; accent-color: var(--accent); flex: none; }
+.tabs { overflow-x: auto; }

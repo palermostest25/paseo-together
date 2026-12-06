@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+- **Shared Claude logins:** Admin → Shared logins. Add a Claude subscription token (`claude setup-token`) or an Anthropic API key once, choose *Everyone* (including people added later) or specific people, and it is delivered into each person's private environment automatically, no per-user login. Live add/revoke/rotate/remove with no restarts; delivery status per login; people see what they have under Account. Secrets are write-only (0600 vault, never in the UI, API, DB, logs or audit). Verified end-to-end with the real worker and the real `claude` binary.
+- **Fix:** the browser-storage clean-up now keeps personal preferences (theme, setup progress, shortcuts) and clears only the host list and caches, so you are not sent through Paseo's setup again at every sign-in.
+- Docs: how to share a project (shared spaces) and the shared-logins guide; backups include the vault; threat model updated.
+
 ## 0.2.0
 - **Fix (blocker for browser use):** the stock Paseo web UI showed "Welcome to Paseo: Connect your computer" after sign-in because the daemon told the browser to connect to its private loopback address. The gateway now rewrites that hint to the address the browser used (https only for the configured public hostname). Verified with the real UI in a real Chromium; an optional E2E test guards it.
 - **Portal redesign** in Paseo's own visual language (its dark/light tokens, green accent, sidebar on desktop, tab bar on phones), consistent dialogs/toasts instead of browser prompts, sign-in at the site root, themed Apps / GitHub / Account / Admin screens. No inline styles (the page CSP forbids them; the old portal's were being ignored).

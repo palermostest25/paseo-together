@@ -154,3 +154,37 @@ test("admin: add a second administrator, hand over the temporary password, promo
   assert.match(p.text(), /@sam/); assert.match(p.text(), /created account/);
   assert.deepEqual(errors, []);
 });
+
+test("shared logins: admin adds a Claude token for chosen people; the secret is never shown again; the recipient sees it under Account; removal works", async () => {
+  const TOKEN = "sk-ant-oat01-" + "Q7".repeat(30);
+  const p = await openPortal(); const { doc, until, errors } = p;
+  await p.signIn("sam"); await until(() => p.text().includes("My projects"));
+  await p.go("#/admin/logins", "No shared logins yet");
+  p.noInlineStyles();
+  p.click(p.btn("Add login")!);
+  await until(() => !!doc.querySelector("dialog[open] input[name=secret]"));
+  setVal(doc.querySelector("dialog[open] input[name=name]")!, "Team Claude");
+  setVal(doc.querySelector("dialog[open] input[name=secret]")!, "not a token at all");
+  p.submit(doc.querySelector("dialog[open] form")!);
+  await until(() => !!doc.querySelector("dialog[open] .err")?.textContent);
+  assert.match(doc.querySelector("dialog[open] .err")!.textContent ?? "", /valid token|starts with sk-ant-/, "a bad token is explained, not accepted");
+  setVal(doc.querySelector("dialog[open] input[name=secret]")!, TOKEN);
+  (doc.querySelector("dialog[open] input[value=chosen]") as HTMLInputElement).checked = true;
+  doc.querySelector("dialog[open] input[value=chosen]")!.dispatchEvent(new p.dom.window.Event("change", { bubbles: true }));
+  const jayBox = [...doc.querySelectorAll("dialog[open] .checks label.check")].find((l) => l.textContent?.includes("@jay"))!.querySelector("input") as HTMLInputElement;
+  jayBox.checked = true;
+  p.submit(doc.querySelector("dialog[open] form")!);
+  await until(() => !doc.querySelector("dialog[open]") && p.text().includes("Team Claude"));
+  assert.match(p.text(), /Claude subscription/); assert.match(p.text(), /@jay/); assert.match(p.text(), /sk-ant-oat0….{4}/, "only a short hint is shown");
+  assert.ok(!doc.documentElement.outerHTML.includes(TOKEN), "the secret is nowhere on the page after saving");
+  p.noInlineStyles();
+  // the recipient sees it by name only
+  const j = await openPortal(); await j.signIn("jay"); await j.until(() => j.text().includes("My projects"));
+  await j.go("#/account", "Logins from your team");
+  assert.match(j.text(), /Team Claude/); assert.ok(!j.dom.window.document.documentElement.outerHTML.includes(TOKEN));
+  assert.ok(![...j.doc.querySelectorAll("nav a")].some((a) => a.textContent === "Admin"));
+  // remove
+  p.click(p.btn("Remove")!); await p.confirmDialog();
+  await until(() => p.text().includes("No shared logins yet"));
+  assert.deepEqual(errors, []);
+});
