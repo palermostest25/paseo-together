@@ -30,7 +30,9 @@ RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LockPersonality=yes
 SystemCallArchitectures=native
-CapabilityBoundingSet=
+# Only capability: bind ports below 1024 (needed if PT_LISTEN uses port 80).
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 ReadWritePaths=/var/lib/paseo-together/gateway /var/lib/paseo-together/provision-queue /run/paseo-together
 ReadOnlyPaths=/var/lib/paseo-together/registry /var/lib/paseo-together/secrets
 

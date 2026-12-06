@@ -35,7 +35,14 @@ export function isBlockedBackendPath(rawUrl: string): boolean {
   return BLOCKED_PATHS.some((re) => re.test(path));
 }
 
-export function proxyHttp(req: IncomingMessage, res: ServerResponse, backend: Backend, secret: string): void {
+const DOCK_TAG = '<script src="/_pt/dock.js" defer></script>';
+
+/** Insert the portal dock link into an HTML document (before </body>, else appended). */
+export function injectDock(html: string): string {
+  return html.includes("</body>") ? html.replace("</body>", () => `${DOCK_TAG}</body>`) : html + DOCK_TAG;
+}
+
+export function proxyHttp(req: IncomingMessage, res: ServerResponse, backend: Backend, secret: string, opts: { dock?: boolean } = {}): void {
   const target = new URL(backend.url);
   const headers: http.OutgoingHttpHeaders = {};
   for (const [k, v] of Object.entries(req.headers)) {
@@ -45,6 +52,7 @@ export function proxyHttp(req: IncomingMessage, res: ServerResponse, backend: Ba
   }
   headers.host = target.host;
   headers.authorization = `Bearer ${secret}`;
+  if (opts.dock) headers["accept-encoding"] = "identity"; // we may rewrite the HTML, so do not accept compressed bodies
   if (req.headers["content-length"]) headers["content-length"] = req.headers["content-length"];
   const up = http.request(
     { host: target.hostname, port: target.port, path: req.url, method: req.method, headers, timeout: 120_000 },
@@ -54,6 +62,24 @@ export function proxyHttp(req: IncomingMessage, res: ServerResponse, backend: Ba
         const lk = k.toLowerCase();
         if (HOP.has(lk) || lk === "set-cookie" || v === undefined) continue;
         out[lk] = v;
+      }
+      if (opts.dock && ur.statusCode === 200 && String(ur.headers["content-type"] ?? "").startsWith("text/html")) {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        ur.on("data", (c: Buffer) => {
+          size += c.length;
+          if (size > 4_000_000) ur.destroy(); // not a normal app shell; give up rather than buffer unbounded
+          else chunks.push(c);
+        });
+        ur.on("end", () => {
+          const body = injectDock(Buffer.concat(chunks).toString("utf8"));
+          delete out.etag;
+          out["content-length"] = Buffer.byteLength(body);
+          res.writeHead(200, out);
+          res.end(body);
+        });
+        ur.on("error", () => res.destroy());
+        return;
       }
       res.writeHead(ur.statusCode ?? 502, out);
       ur.pipe(res);

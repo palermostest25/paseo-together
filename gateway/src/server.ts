@@ -2,7 +2,7 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDb } from "./db.ts";
@@ -92,7 +92,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
   const cookieName = config.cookieSecure ? "__Host-pt_session" : "pt_session";
   const portalDir = config.portalDir ?? join(dirname(fileURLToPath(import.meta.url)), "..", "portal");
   const assets: Record<string, { type: string; body: Buffer }> = {};
-  for (const [name, type] of [["portal.html", "text/html; charset=utf-8"], ["portal.js", "text/javascript; charset=utf-8"], ["portal.css", "text/css; charset=utf-8"]] as const) {
+  for (const [name, type] of [["portal.html", "text/html; charset=utf-8"], ["portal.js", "text/javascript; charset=utf-8"], ["portal.css", "text/css; charset=utf-8"], ["dock.js", "text/javascript; charset=utf-8"]] as const) {
     assets[name] = { type, body: readFileSync(join(portalDir, name)) };
   }
   const allowedHosts = new Set(config.allowedHosts);
@@ -536,6 +536,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
         if (url.pathname === "/_pt" || url.pathname === "/_pt/" || url.pathname === "/_pt/login") return serveAsset(res, "portal.html");
         if (url.pathname === "/_pt/portal.js") return serveAsset(res, "portal.js");
         if (url.pathname === "/_pt/portal.css") return serveAsset(res, "portal.css");
+        if (url.pathname === "/_pt/dock.js") return serveAsset(res, "dock.js");
         if (url.pathname.startsWith("/_pt/")) throw new HttpError(404, "Not found");
 
         // CORS preflight for bearer-authenticated clients (preflights carry no credentials). Grants no cookie access.
@@ -568,10 +569,8 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
             if (!target) throw new HttpError(503, "This environment is still being prepared.");
             return proxyHttp(req, res, target.backend, target.secret);
           }
-          if (wantsHtml) {
-            res.writeHead(302, { location: "/_pt/" });
-            return void res.end();
-          }
+          // Browser navigation without a session: show the sign-in page right here (no redirect to /_pt/).
+          if (wantsHtml) return serveAsset(res, "portal.html");
           return sendJson(res, 401, { error: "Not signed in." });
         }
         if (!SAFE_METHODS.has(req.method ?? "") && !originOk(req)) throw new HttpError(403, "Bad origin");
@@ -583,7 +582,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
           }
           throw target;
         }
-        proxyHttp(req, res, target.backend, target.secret);
+        proxyHttp(req, res, target.backend, target.secret, { dock: wantsHtml }); // browser page loads get the small "Spaces" link
       } catch (e) {
         if (res.headersSent) return void res.destroy();
         if (e instanceof HttpError) return sendJson(res, e.status, { error: e.message });
@@ -665,7 +664,10 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
   };
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+// Run as a program only when executed directly. Compare REAL paths: systemd starts us through the
+// /opt/paseo-together/current symlink, so argv[1] != import.meta.url's resolved path (this bug once made the service exit 0 silently).
+const isMain = (() => { try { return !!process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url); } catch { return false; } })();
+if (isMain) {
   const cfg = configFromEnv();
   const gw = createGateway(cfg);
   void gw.listen().then((p) => console.log(`[gateway] listening on ${cfg.listenHost}:${p}`));

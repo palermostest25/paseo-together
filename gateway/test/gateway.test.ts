@@ -18,6 +18,7 @@ function fakeBackend(secret: string, label: string) {
     seen.push({ headers: req.headers, url: req.url ?? "" });
     if (req.headers.authorization !== `Bearer ${secret}`) { res.writeHead(401); return void res.end("{}"); }
     res.setHeader("set-cookie", "leak=1");
+    if (req.url === "/page") { res.writeHead(200, { "content-type": "text/html; charset=utf-8", etag: "W/\"x\"" }); return void res.end("<html><body><div id=root>"+label+"</div></body></html>"); }
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ backend: label }));
   });
@@ -341,6 +342,24 @@ test("app passwords: revoke / unshare / disable cut live streams and stop workin
   assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${t3.token}` } })).status, 401);
   await call("POST", `/_pt/api/admin/users/${ids.jay}/enable`, { cookie: sam.cookie, csrf: sam.csrf, body: {} });
   assert.equal((await call("GET", "/api/status", { headers: { authorization: `Bearer ${t3.token}` } })).status, 401, "re-enabling the user does not resurrect revoked tokens");
+});
+
+test("no /_pt needed: signed-out browsers get the sign-in page at /, signed-in browsers get the app plus a link back to the portal", async () => {
+  const anon = await call("GET", "/page", { headers: { accept: "text/html" } });
+  assert.equal(anon.status, 200); assert.match(anon.text, /\/_pt\/portal\.js/); assert.ok(!anon.text.includes("<div id=root>"), "no backend content for signed-out users");
+  assert.equal((await call("GET", "/page", { headers: { accept: "application/json" } })).status, 401, "non-browser callers still get 401");
+  const sam = await login("sam", PW);
+  const page = await call("GET", "/page", { cookie: sam.cookie, headers: { accept: "text/html" } });
+  assert.equal(page.status, 200); assert.match(page.text, /<div id=root>SAM<\/div><script src="\/_pt\/dock\.js" defer><\/script><\/body>/);
+  assert.equal(Number(page.headers["content-length"]), Buffer.byteLength(page.text), "content-length matches the rewritten body");
+  assert.equal(page.headers.etag, undefined);
+  const api = await call("GET", "/api/status", { cookie: sam.cookie, headers: { accept: "application/json" } });
+  assert.ok(!api.text.includes("dock.js"), "JSON is never rewritten");
+  const tok = (await call("POST", "/_pt/api/app-tokens", { cookie: sam.cookie, csrf: sam.csrf, body: { spaceId: ids.samSpace, label: "dock" } })).json.token;
+  const viaApp = await call("GET", "/page", { headers: { authorization: `Bearer ${tok}`, accept: "text/html" } });
+  assert.ok(!viaApp.text.includes("dock.js"), "app-password callers get the untouched page");
+  const dock = await call("GET", "/_pt/dock.js");
+  assert.equal(dock.status, 200); assert.match(String(dock.headers["content-type"]), /javascript/); assert.ok(dock.text.includes('"/_pt/"'));
 });
 
 test("login rate limiting locks the username after repeated failures (even with the right password)", async () => {

@@ -7,7 +7,7 @@ deliberate sharing, separate GitHub identities** — without modifying Paseo.
 OS-level isolation between users depends on the root installer and **has not been verified yet** — read [docs/test-report.md](docs/test-report.md) first.
 
 ```
-browser ──HTTPS──▶ Cloudflare Tunnel ──▶ gateway :18080 (login, sessions, ACL, audit)
+browser/app ─HTTPS─▶ Cloudflare Tunnel ─▶ gateway :80 (login, sessions, ACL, audit)
                                           ├──▶ Paseo daemon "sam"   (Unix user pt-u-…, 127.0.0.1:182xx)
                                           ├──▶ Paseo daemon "jay"   (Unix user pt-u-…, 127.0.0.1:182xx)
                                           └──▶ Paseo daemon "team"  (shared space, members only)

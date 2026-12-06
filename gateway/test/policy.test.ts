@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { can, type Principal, type SpaceInfo } from "../src/policy.ts";
 import { FailureLimiter } from "../src/ratelimit.ts";
+import { injectDock } from "../src/proxy.ts";
 import { hashPassword, verifyPassword, validatePasswordPolicy, hashToken, newToken } from "../src/crypto.ts";
 
 const sam: Principal = { userId: 1, role: "admin", disabled: false };
@@ -60,4 +61,10 @@ test("rate limiter locks after N failures, then expires; success resets", () => 
   l.fail("k");
   l.fail("k");
   assert.equal(l.retryAfter("k"), 0);
+});
+
+test("injectDock: before </body> when present, appended otherwise, never duplicated markup elsewhere", () => {
+  assert.equal(injectDock("<body>a</body>"), '<body>a<script src="/_pt/dock.js" defer></script></body>');
+  assert.equal(injectDock("<p>x</p>"), '<p>x</p><script src="/_pt/dock.js" defer></script>');
+  assert.equal(injectDock("<body>$&</body>"), '<body>$&<script src="/_pt/dock.js" defer></script></body>', "replacement patterns in page content are not interpreted");
 });

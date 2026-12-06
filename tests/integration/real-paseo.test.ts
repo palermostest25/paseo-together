@@ -87,9 +87,12 @@ test("daemons are loopback-only, password-protected, relay disabled; secret file
 test("real Paseo web UI loads through the gateway after login (and not before)", async () => {
   const sam = await login("sam");
   const anon = await get(gwPort, "/", { host: `127.0.0.1:${gwPort}`, accept: "text/html" });
-  assert.equal(anon.status, 302); assert.equal(anon.headers.location, "/_pt/");
+  assert.equal(anon.status, 200); assert.match(anon.text, /\/_pt\/portal\.js/, "signed-out visitors see the sign-in page at /");
+  assert.ok(!anon.text.includes("_expo"), "and none of the app");
   const page = await get(gwPort, "/", { host: `127.0.0.1:${gwPort}`, accept: "text/html", cookie: sam.cookie });
   assert.equal(page.status, 200); assert.match(page.text, /<html/i);
+  assert.match(page.text, /_expo\/static\/js\/web\/index-/, "the real Paseo app shell is intact");
+  assert.ok(page.text.includes('<script src="/_pt/dock.js" defer></script>'), "with the portal link injected");
   const st = await get(gwPort, "/api/status", { host: `127.0.0.1:${gwPort}`, cookie: sam.cookie });
   assert.equal(st.status, 200);
   const secret = readFileSync(join(dir, "secrets/u-sam00000002/daemon-secret"), "utf8").trim();

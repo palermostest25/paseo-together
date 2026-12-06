@@ -37,7 +37,7 @@
     const p = el("input", { id: "p", name: "password", type: "password", autocomplete: "current-password", required: true });
     const f = el("form", { onsubmit: run(err, async () => {
       const r = await api("POST", "/login", { username: u.value, password: p.value });
-      p.value = ""; csrf = r.csrf; await boot();
+      p.value = ""; csrf = r.csrf; if (!location.pathname.startsWith("/_pt")) { location.reload(); return; } await boot();
     }) },
       el("label", { for: "u" }, "Username"), u,
       el("label", { for: "p" }, "Password"), p,

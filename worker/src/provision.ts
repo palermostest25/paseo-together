@@ -3,7 +3,7 @@
 // only things a request can influence are (a) a validated ref and (b) whether it is "personal" or "shared".
 // Usernames, paths, ports and unit names are all derived by this program.
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { realpathSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -101,6 +101,8 @@ function userExists(u: string): boolean {
   try { execFileSync("id", ["-u", u], { stdio: "ignore" }); return true; } catch { return false; }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+// Compare REAL paths: systemd launches us via the /opt/paseo-together/current symlink (see gateway/src/server.ts).
+const isMain = (() => { try { return !!process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url); } catch { return false; } })();
+if (isMain) {
   try { run(); } catch (e) { console.error("[provision] failed:", e instanceof Error ? e.message : e); process.exit(1); }
 }

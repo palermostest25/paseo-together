@@ -25,7 +25,7 @@ command -v useradd >/dev/null || fail "useradd required"
 [ -x /usr/bin/paseo ] || fail "/usr/bin/paseo not found (install @getpaseo/cli first)"
 PV="$(/usr/bin/paseo --version)"; say "paseo version: $PV (tested: 0.19.2)"
 case "$PV" in 0.19.*) ;; *) say "WARNING: untested Paseo version $PV";; esac
-for p in 18080; do if ss -ltn 2>/dev/null | grep -q ":$p "; then fail "port $p already in use"; fi; done
+[ -f /etc/paseo-together/gateway.env ] || { ss -ltn 2>/dev/null | grep -q ":18080 " && fail "port 18080 already in use (fresh install stages the gateway there)"; true; }
 
 say "verifying checksum"
 GOT="$(sha256sum "$TARBALL" | cut -d' ' -f1)"
@@ -59,6 +59,8 @@ for u in paseo-together-gateway.service paseo-together-backend@.service paseo-to
 systemctl daemon-reload
 systemctl enable --now paseo-together-provision.path
 systemctl enable paseo-together-gateway.service
+systemctl try-restart paseo-together-gateway.service || true   # upgrade: pick up the new code
+systemctl start paseo-together-provision.service || true      # create any backends requested while nothing was listening
 say "installed. Next:"
 cat <<'MSG'
   1. Create the first administrator (prompts for a password, no default):

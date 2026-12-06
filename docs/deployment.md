@@ -31,20 +31,30 @@ Each new user gets a personal backend (provisioned within seconds; "Preparing…
 
 Provider logins (Claude Code, Codex, OpenCode) are per backend: open a terminal inside your space in Paseo and run the provider's own login (`claude`, `codex login`, …). Credentials land in *your* backend home only.
 
-## 4. Reach it directly (phone, apps, browser) - no tunnels, no SSH
-Use Cloudflare Tunnel with a **second hostname** so your current `paseo.denby.dev` keeps working while you test:
+## 4. Make the gateway the main thing: port 80 (and old Paseo on 18080)
+Target layout: **gateway on `127.0.0.1:80`** (Cloudflare Tunnel origin stays `http://localhost:80`, so nothing changes in Cloudflare) and your original Paseo on **`0.0.0.0:18080`** (LAN, same password as before). Signed-out visitors to `https://paseo.denby.dev/` see the sign-in page directly; no `/_pt` needed. Inside the Paseo UI a small round link (bottom-right) returns to the portal.
 
-1. Cloudflare Zero Trust -> Networks -> Tunnels -> your tunnel -> *Public hostnames* -> **Add**: hostname `paseo-new.denby.dev` (any free name), service `HTTP` -> `localhost:18080`. WebSockets work by default.
-2. On the LXC: `sudoedit /etc/paseo-together/gateway.env` and set
-   `PT_PUBLIC_URL=https://paseo-new.denby.dev` and `PT_ALLOWED_HOSTS=paseo-new.denby.dev,paseo.denby.dev`, then `sudo systemctl restart paseo-together-gateway`.
-3. **Phone/desktop browser:** open `https://paseo-new.denby.dev/_pt/`, sign in, tap **Open**. Add to home screen for an app-like PWA.
-4. **Paseo mobile/desktop apps and app.paseo.sh:** in the portal open **Apps & devices**, pick a space, name the device, **Create app password**, copy it (shown once). In the Paseo app: *Add host* -> address `paseo-new.denby.dev`, port `443`, TLS on, password = the app password. Want a second space (e.g. a shared one) in the app? Create another app password for it and add it as a second host. Revoke any device from the same screen.
+Do this only after the gateway answers on its current port (`curl -s http://127.0.0.1:18080/_pt/readyz` -> `{"ok":true}`).
+**Restarting the old Paseo stops every agent/session running inside it** (including any chat that is itself running in that Paseo) - do it when that is fine.
+```bash
+# 1. move the OLD Paseo to 18080
+cp /home/paseo/.paseo/config.json /home/paseo/.paseo/config.json.bak-before-together
+sed -i 's|"listen": "0.0.0.0:80"|"listen": "0.0.0.0:18080"|' /home/paseo/.paseo/config.json
+grep '"listen"' /home/paseo/.paseo/config.json
+systemctl restart paseo.service
+# 2. move the GATEWAY to 80 (the unit already grants CAP_NET_BIND_SERVICE)
+sed -i 's|^PT_LISTEN=.*|PT_LISTEN=127.0.0.1:80|' /etc/paseo-together/gateway.env
+systemctl restart paseo-together-gateway
+curl -s http://127.0.0.1:80/_pt/readyz
+```
+Rollback: restore `config.json.bak-before-together`, set `PT_LISTEN=127.0.0.1:18080`, restart both services.
+The gateway deliberately stays on loopback: it serves sign-in cookies marked Secure, which only work over the HTTPS hostname.
 
-### Final cutover (only after you are happy)
-Change the tunnel's `paseo.denby.dev` public hostname service from `localhost:80` to `localhost:18080` and set `PT_PUBLIC_URL=https://paseo.denby.dev`. Reverting the service back to `localhost:80` is the rollback. Keep `PT_TRUST_LOOPBACK_PROXY=1` (cloudflared connects from loopback) and keep the gateway bound to `127.0.0.1`.
-Your existing projects remain in the original daemon (`/home/paseo/.paseo`); importing them into a personal space is a manual copy in v0.1.
+## 5. Phone, apps, app.paseo.sh
+* **Browser (phone/desktop):** open `https://paseo.denby.dev/`, sign in. Add to home screen for an app-like PWA.
+* **Paseo mobile/desktop apps and app.paseo.sh:** in the portal (round link in the Paseo UI, or `/_pt/`) open **Apps & devices**, pick a space, name the device, **Create app password** (shown once). In the Paseo app: *Add host* -> `paseo.denby.dev`, port `443`, TLS on, password = the app password. For a second space (e.g. a shared one) create another app password and add it as a second host. Hosts you added earlier with the old Paseo password must be removed and re-added.
 
-## 5. Operate
+## 6. Operate
 | Task | Command |
 |---|---|
 | Status / health | `scripts/healthcheck.sh` · `systemctl status paseo-together-gateway` |
