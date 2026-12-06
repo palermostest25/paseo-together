@@ -60,9 +60,10 @@ systemctl daemon-reload
 systemctl enable --now paseo-together-provision.path
 systemctl enable paseo-together-gateway.service
 say "installed. Next:"
-cat <<MSG
-  1. sudo -u pt-gateway env \$(cat /etc/paseo-together/gateway.env | xargs) node $PREFIX/current/gateway/dist/cli.js create-admin <your-username>
+cat <<'MSG'
+  1. Create the first administrator (prompts for a password, no default):
+     sudo -u pt-gateway bash -c 'set -a; . /etc/paseo-together/gateway.env; set +a; exec node --disable-warning=ExperimentalWarning /opt/paseo-together/current/gateway/dist/cli.js create-admin <your-username>'
   2. sudo systemctl start paseo-together-gateway
-  3. Test on http://<host>:18080/_pt/  (the existing Paseo on port 80 is untouched)
-  4. When satisfied, follow docs/deployment.md "Cutover".
+  3. Check: curl -s http://127.0.0.1:18080/_pt/readyz   (the existing Paseo on port 80 is untouched)
+  4. Reach it from your phone/apps: see docs/deployment.md section 4 (second Cloudflare Tunnel hostname).
 MSG
