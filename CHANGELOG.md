@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+- **`sudo paseo-together add-login claude <name> <token-file>`** (also `api-key`): shares a Claude token with everyone straight from the host, no admin-portal sign-in needed. The file is read once, the secret goes to the private vault, and the running gateway is told to deliver it immediately (SIGHUP re-sync). The secret is never printed, logged or put in the database.
+- Gateway re-syncs shared logins on SIGHUP.
+
 ## 0.3.0
 - **Shared Claude logins:** Admin → Shared logins. Add a Claude subscription token (`claude setup-token`) or an Anthropic API key once, choose *Everyone* (including people added later) or specific people, and it is delivered into each person's private environment automatically, no per-user login. Live add/revoke/rotate/remove with no restarts; delivery status per login; people see what they have under Account. Secrets are write-only (0600 vault, never in the UI, API, DB, logs or audit). Verified end-to-end with the real worker and the real `claude` binary.
 - **Fix:** the browser-storage clean-up now keeps personal preferences (theme, setup progress, shortcuts) and clears only the host list and caches, so you are not sent through Paseo's setup again at every sign-in.

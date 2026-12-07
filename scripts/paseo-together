@@ -5,6 +5,7 @@
 #   sudo paseo-together set-role <user> admin|member
 #   sudo paseo-together reset-password <user>
 #   sudo paseo-together enable <user>
+#   sudo paseo-together add-login claude <name> <token-file>   share a Claude token with everyone (also: api-key)
 #   sudo paseo-together list-users
 #   sudo paseo-together config                   show settings;  config set KEY=VALUE [KEY=VALUE...]  (restarts the gateway)
 #   sudo paseo-together backup [dir]
@@ -82,6 +83,7 @@ cmd="${1:-help}"; shift || true
 case "$cmd" in
   doctor|status) doctor;;
   create-admin|reset-password|set-role|enable|list-users) cli "$cmd" "$@";;
+  add-login) cli add-login "$@"; systemctl kill --kill-whom=main -s HUP paseo-together-gateway 2>/dev/null || true;;
   config) if [ "${1:-}" = set ]; then shift; config_set "$@"; else grep -vE '^\s*$' "$ENV"; fi;;
   backup) bash "$CUR/scripts/backup.sh" "$@";;
   logs) case "${1:-gateway}" in gateway) journalctl -u paseo-together-gateway -n 80 --no-pager;; backends) journalctl -u 'paseo-together-backend@*' -n 80 --no-pager;; provision) journalctl -u paseo-together-provision -n 80 --no-pager;; *) echo "gateway|backends|provision" >&2; exit 2;; esac;;

@@ -159,7 +159,7 @@ export class Store {
     const r = this.db.prepare("SELECT * FROM credentials WHERE id = ?").get(id) as Row | undefined;
     return r ? this.credentialFrom(r) : null;
   }
-  createCredential(input: { name: string; kind: CredentialKind; hint: string; everyone: boolean; userIds: number[]; createdBy: number }): CredentialRow {
+  createCredential(input: { name: string; kind: CredentialKind; hint: string; everyone: boolean; userIds: number[]; createdBy: number | null }): CredentialRow {
     return this.tx(() => {
       const t = this.now();
       const res = this.db.prepare("INSERT INTO credentials (name, kind, hint, everyone, created_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?)").run(input.name, input.kind, input.hint, input.everyone ? 1 : 0, input.createdBy, t, t);

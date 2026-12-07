@@ -34,7 +34,7 @@ Each new user gets a private Paseo environment within seconds ("Preparing…" tu
 Open it yourself the same way, then add or clone projects inside it. Projects already in your private space are not moved automatically; push them to Git and clone them into the shared space.
 Removing someone is immediate and cuts any open session. Your private space is never visible to anyone, administrators included.
 
-**Claude logins everyone can use** (no one has to log in to Claude themselves): Portal → **Admin → Shared logins → Add login**.
+**Claude logins everyone can use** (no one has to log in to Claude themselves): Portal → **Admin → Shared logins → Add login**, or from the host: `sudo paseo-together add-login claude "Team Claude" /path/to/token-file` (then delete the file).
 On any computer where Claude Code is signed in with your subscription run `claude setup-token` and paste the token it prints (or add an Anthropic API key). Choose **Everyone** (including people added later) or **Only people I choose**.
 It is delivered into each person's private environment within seconds and applies to their next Claude session; running agents are not restarted. Remove or change access any time and it is taken back the same way.
 * People with access can use it from inside their own environment, so treat it like sharing the password. To cut someone off permanently, remove their access **and** revoke the token in your Claude account.

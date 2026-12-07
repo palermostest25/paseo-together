@@ -3,7 +3,7 @@
 Let two (or more) people share one self-hosted [Paseo](https://github.com/getpaseo/paseo) installation: **username + password login, private by default,
 deliberate sharing, separate GitHub identities** — without modifying Paseo.
 
-**Status: v0.3.0.** Sign-in, private spaces, sharing, app passwords, two-administrator management and a Paseo-styled portal are implemented and tested against real Paseo 0.19.2,
+**Status: v0.3.1.** Sign-in, private spaces, sharing, app passwords, two-administrator management and a Paseo-styled portal are implemented and tested against real Paseo 0.19.2,
 including the stock Paseo web UI in a real browser. OS-level isolation between users depends on the root installer and **has not been verified on a real host yet**: read [docs/test-report.md](docs/test-report.md).
 
 ```

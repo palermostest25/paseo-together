@@ -1,3 +1,7 @@
+## Paseo Together v0.3.1
+
+Adds `sudo paseo-together add-login claude <name> <token-file>` to share a Claude token with everyone from the host. Everything below is v0.3.0 content that still applies.
+
 ## Paseo Together v0.3.0
 
 Supported Paseo: **0.19.2** (pinned; other versions untested).

@@ -4,6 +4,7 @@
 //   ptctl list-users
 //   ptctl set-role <username> admin|member     (rescue: regain an administrator)
 //   ptctl enable <username>
+//   ptctl add-login <claude|api-key> <name> <secret-file>   (share a login with everyone; the file is read once, then you should delete it)
 //   ptctl backup <dest.db>
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
@@ -13,8 +14,10 @@ import { Store, USERNAME_RE } from "./store.ts";
 import { hashPassword, validatePasswordPolicy } from "./crypto.ts";
 import { configFromEnv } from "./server.ts";
 import { ProvisionQueue } from "./backends.ts";
+import { CredentialVault } from "./vault.ts";
+import { hintOf, validateSecret } from "./credentials.ts";
 import { backup } from "node:sqlite";
-import { chmodSync } from "node:fs";
+import { chmodSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
 function prompt(question: string, hidden: boolean): Promise<string> {
@@ -77,10 +80,21 @@ async function main(): Promise<void> {
     store.setDisabled(user.id, false);
     store.audit(null, "user.enable.cli", user.username, null);
     console.log(`${user.username} enabled.`);
+  } else if (cmd === "add-login") {
+    const kind = arg === "claude" ? "claude_token" : arg === "api-key" ? "anthropic_api_key" : null;
+    const [name, file] = [process.argv[4], process.argv[5]];
+    if (!kind || !name || !file) throw new Error("usage: ptctl add-login <claude|api-key> <name> <secret-file>");
+    const v = validateSecret(kind, readFileSync(file, "utf8"));
+    if ("error" in v) throw new Error(v.error);
+    if (store.listCredentials().some((c) => c.name.toLowerCase() === name.toLowerCase())) throw new Error("A shared login with that name already exists.");
+    const row = store.createCredential({ name, kind, hint: hintOf(v.secret), everyone: true, userIds: [], createdBy: null });
+    new CredentialVault(cfg.credentialsDir!).write(row.id, v.secret);
+    store.audit(null, "credential.created.cli", name, null, { kind, everyone: true });
+    console.log(`Shared login '${name}' added for everyone. Running environments pick it up within seconds.`);
   } else if (cmd === "list-users") {
     for (const u of store.listUsers()) console.log(`${u.username}\t${u.role}${u.disabled ? "\tdisabled" : ""}`);
   } else {
-    console.error("commands: create-admin <user> | reset-password <user> | set-role <user> admin|member | enable <user> | list-users | backup <dest>");
+    console.error("commands: create-admin <user> | reset-password <user> | set-role <user> admin|member | enable <user> | add-login <claude|api-key> <name> <file> | list-users | backup <dest>");
     process.exit(2);
   }
 }

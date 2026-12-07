@@ -87,6 +87,7 @@ export interface Gateway {
   close(): Promise<void>;
   sweep(): number;
   hub: WorkerHub;
+  syncCredentials(): Promise<void>;
 }
 
 export function createGateway(config: GatewayConfig, deps: { store?: Store } = {}): Gateway {
@@ -740,6 +741,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
     config,
     sweep,
     hub,
+    syncCredentials: () => creds.syncAll(),
     listen: async () => {
       await hub.listen();
       return new Promise((resolve) => {
@@ -766,6 +768,7 @@ if (isMain) {
   const gw = createGateway(cfg);
   void gw.listen().then((p) => console.log(`[gateway] listening on ${cfg.listenHost}:${p}`));
   const stop = () => void gw.close().then(() => process.exit(0));
+  process.on("SIGHUP", () => void gw.syncCredentials());
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
 }
