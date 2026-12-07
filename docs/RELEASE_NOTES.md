@@ -1,6 +1,6 @@
-## Paseo Together v0.3.2
+## Paseo Together v0.3.3
 
-Adds `sudo paseo-together add-login claude <name> <token-file>` to share a Claude token with everyone from the host. Everything below is v0.3.0 content that still applies.
+Portal: "← Back to Paseo" link on every portal page (including Admin). Also adds `sudo paseo-together add-login claude <name> <token-file>` to share a Claude token with everyone from the host. Everything below is v0.3.0 content that still applies.
 
 ## Paseo Together v0.3.0
 

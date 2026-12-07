@@ -190,12 +190,13 @@
     const nav = el("nav", { class: "nav", "aria-label": "Sections" }, items.map(([key, label, ic]) =>
       el("a", { href: "#/" + key, ...(key === current ? { "aria-current": "page" } : {}) }, icon(ic), el("span", {}, label))));
     const side = el("aside", { class: "side" },
-      el("div", { class: "brand" }, el("span", { class: "mark" }, "P"), "Paseo Together"), nav,
+      el("div", { class: "brand" }, el("span", { class: "mark" }, "P"), "Paseo Together"),
+      el("a", { class: "backlink", href: "/", title: "Go back to Paseo (your open space)" }, "← Back to Paseo"), nav,
       el("div", { class: "me" }, el("span", { class: "avatar" }, initial(me.user.displayName || me.user.username)),
         el("div", { class: "who" }, el("b", {}, me.user.displayName || me.user.username), el("span", { class: "muted small" }, "@" + me.user.username)),
         el("button", { class: "btn ghost sm", onclick: act(signOut) }, "Sign out")));
     root.replaceChildren(el("div", { class: "shell" }, side, el("main", { class: "main" },
-      el("div", { class: "mtop" }, el("div", { class: "brand" }, el("span", { class: "mark" }, "P"), "Paseo Together"), el("span", { class: "avatar" }, initial(me.user.displayName || me.user.username))),
+      el("div", { class: "mtop" }, el("a", { class: "backlink", href: "/" }, "← Paseo"), el("span", { class: "avatar" }, initial(me.user.displayName || me.user.username))),
       el("div", { class: "page" }, content))));
   }
   async function signOut() { try { await api("POST", "/logout", {}); } catch { /* already out */ } await wipeAppStorage(); csrf = ""; me = null; handover = null; await boot(); }

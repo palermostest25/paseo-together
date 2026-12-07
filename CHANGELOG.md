@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.3
+- Portal (including Admin) now has a "← Back to Paseo" link in the sidebar and top bar that returns to your open space.
+
 ## 0.3.2
 - Fix: `add-login` now reads the token file as root and pipes it in, so it works for files in a home directory (the service user cannot read those).
 
