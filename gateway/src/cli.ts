@@ -4,7 +4,7 @@
 //   ptctl list-users
 //   ptctl set-role <username> admin|member     (rescue: regain an administrator)
 //   ptctl enable <username>
-//   ptctl add-login <claude|api-key> <name> <secret-file>   (share a login with everyone; the file is read once, then you should delete it)
+//   ptctl add-login <claude|api-key> <name> <secret-file|->   (share a login with everyone; '-' reads stdin; delete the file afterwards)
 //   ptctl backup <dest.db>
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
@@ -84,7 +84,7 @@ async function main(): Promise<void> {
     const kind = arg === "claude" ? "claude_token" : arg === "api-key" ? "anthropic_api_key" : null;
     const [name, file] = [process.argv[4], process.argv[5]];
     if (!kind || !name || !file) throw new Error("usage: ptctl add-login <claude|api-key> <name> <secret-file>");
-    const v = validateSecret(kind, readFileSync(file, "utf8"));
+    const v = validateSecret(kind, readFileSync(file === "-" ? 0 : file, "utf8"));
     if ("error" in v) throw new Error(v.error);
     if (store.listCredentials().some((c) => c.name.toLowerCase() === name.toLowerCase())) throw new Error("A shared login with that name already exists.");
     const row = store.createCredential({ name, kind, hint: hintOf(v.secret), everyone: true, userIds: [], createdBy: null });

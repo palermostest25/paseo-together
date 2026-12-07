@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.2
+- Fix: `add-login` now reads the token file as root and pipes it in, so it works for files in a home directory (the service user cannot read those).
+
 ## 0.3.1
 - **`sudo paseo-together add-login claude <name> <token-file>`** (also `api-key`): shares a Claude token with everyone straight from the host, no admin-portal sign-in needed. The file is read once, the secret goes to the private vault, and the running gateway is told to deliver it immediately (SIGHUP re-sync). The secret is never printed, logged or put in the database.
 - Gateway re-syncs shared logins on SIGHUP.

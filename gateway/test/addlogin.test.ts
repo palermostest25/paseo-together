@@ -10,7 +10,7 @@ const CLI = new URL("../src/cli.ts", import.meta.url).pathname;
 const TOKEN = "sk-ant-oat01-" + "Zq".repeat(30);
 
 function run(dir: string, ...args: string[]) {
-  return spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", CLI, ...args], { env: { PATH: process.env.PATH ?? "", PT_DB: join(dir, "gw.db"), PT_CREDENTIALS_DIR: join(dir, "cred") }, encoding: "utf8" });
+  return spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", CLI, ...args], { input: args[3] === "-" ? readFileSync(join(dir, "tok")) : undefined, env: { PATH: process.env.PATH ?? "", PT_DB: join(dir, "gw.db"), PT_CREDENTIALS_DIR: join(dir, "cred") }, encoding: "utf8" });
 }
 
 test("add-login stores the token privately, shares it with everyone, and never prints it", () => {
@@ -26,6 +26,8 @@ test("add-login stores the token privately, shares it with everyone, and never p
     const row = db.prepare("SELECT name, kind, everyone, hint, created_by FROM credentials").get() as Record<string, unknown>;
     db.close();
     assert.deepEqual({ ...row }, { name: "Team Claude", kind: "claude_token", everyone: 1, hint: `${TOKEN.slice(0, 11)}…${TOKEN.slice(-4)}`, created_by: null });
+    // the wrapper pipes the file in (the service user cannot read root's or a home directory's files)
+    assert.equal(run(dir, "add-login", "claude", "Piped", "-").status, 0);
     // duplicate name and malformed token are refused
     assert.equal(run(dir, "add-login", "claude", "team claude", join(dir, "tok")).status, 1);
     writeFileSync(join(dir, "bad"), "not a token");
