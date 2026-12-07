@@ -15,4 +15,5 @@ echo "$VER" > build/package/VERSION
 (cd build/package/worker && npm install --omit=dev --ignore-scripts --no-package-lock --silent)
 tar --sort=name --mtime='2026-01-01' --owner=0 --group=0 --numeric-owner -czf "build/paseo-together-$VER.tgz" -C build package
 (cd build && sha256sum "paseo-together-$VER.tgz" > SHA256SUMS)
+cp scripts/upgrade.sh build/upgrade.sh
 echo "built build/paseo-together-$VER.tgz"; cat build/SHA256SUMS

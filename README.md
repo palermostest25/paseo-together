@@ -3,7 +3,7 @@
 Let two (or more) people share one self-hosted [Paseo](https://github.com/getpaseo/paseo) installation: **username + password login, private by default,
 deliberate sharing, separate GitHub identities** — without modifying Paseo.
 
-**Status: v0.4.0.** Sign-in, private spaces, sharing, app passwords, two-administrator management and a Paseo-styled portal are implemented and tested against real Paseo 0.19.2,
+**Status: v0.5.0.** Sign-in, private spaces, sharing, app passwords, two-administrator management and a Paseo-styled portal are implemented and tested against real Paseo 0.19.2,
 including the stock Paseo web UI in a real browser. OS-level isolation between users depends on the root installer and **has not been verified on a real host yet**: read [docs/test-report.md](docs/test-report.md).
 
 ```
@@ -18,6 +18,16 @@ browser/app ─HTTPS─▶ Cloudflare Tunnel ─▶ gateway (login, sessions, AC
 * **Shared Claude logins:** admins add a login once and choose who gets it (Admin → Shared logins); it is delivered to each environment automatically.
 * Operate with one command: `sudo paseo-together doctor | create-admin | config | backup | logs`.
 * Docs: [architecture decision](docs/architecture-decision.md) · [threat model](docs/threat-model.md) · [deployment](docs/deployment.md) · [test report](docs/test-report.md)
+
+## Team mode (recommended for people who trust each other)
+One shared Paseo, separate sign-ins, per-account project lists:
+```bash
+curl -fsSL https://github.com/palermostest25/paseo-together/releases/latest/download/upgrade.sh | sudo bash -s -- --team
+```
+* Everyone uses the existing Paseo on the machine, so its Claude, Codex and GitHub logins work for everyone with nothing to set up.
+* You only see projects shared with you. Open a project, click the green **P** tab, tick who can see it.
+* It stops accidents, not people: anyone with an account can run agents and terminals on the machine, and commits use the shared Git identity.
+* `sudo paseo-together team off` returns to private environments per person.
 
 ## Develop
 ```bash

@@ -147,6 +147,18 @@ DROP TABLE _g;
 DROP TABLE _c;
 `,
   },
+  {
+    version: 5,
+    name: "project_access",
+    sql: `
+-- Team mode: who a project (identified by its folder) is shared with. No rows = it belongs to the owner only.
+CREATE TABLE project_access (
+  root TEXT NOT NULL,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (root, user_id)
+);
+`,
+  },
 ];
 
 export function openDb(path: string): DB {

@@ -63,6 +63,9 @@ systemctl enable --now paseo-together-provision.path
 systemctl enable paseo-together-gateway.service
 systemctl restart paseo-together-gateway.service || true      # (re)start: also revives a gateway that had exited under an older release
 systemctl start paseo-together-provision.service || true      # create any backends requested while nothing was listening
+# Environments load their code at start, so restart the running ones or they keep the OLD release (interrupts turns in progress; chats are kept).
+RUNNING="$(systemctl list-units --no-legend --plain --state=active 'paseo-together-backend@*.service' | awk '{print $1}')"
+[ -z "$RUNNING" ] || { say "restarting environments so they run $VER"; systemctl restart $RUNNING || say "WARNING: an environment did not restart (sudo paseo-together doctor)"; }
 say "installed $VER."
 cat <<'MSG'
 

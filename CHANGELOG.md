@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+- **Team mode** (`sudo paseo-together team on`): everyone signs in to *your existing Paseo* (its projects, chats and Claude/Codex/GitHub logins), and each account only sees the projects shared with it. Share or unshare from the green "P" tab inside Paseo; the other person's sidebar updates live. New projects belong to whoever made them; existing ones to the first administrator. Works in the browser and with app passwords on phone/desktop. This prevents accidents, it is not a security boundary.
+- **One-command upgrade:** `sudo paseo-together upgrade`, or `upgrade.sh` from the release.
+- **Fix:** upgrades now restart running private environments; before, they kept running old code (so, for example, shared logins added in 0.3 never reached environments created on 0.2 or earlier).
+
 ## 0.4.0
 - **In-app space switcher.** The green "P" tab inside the Paseo UI now opens a panel: see where you are (private or shared), switch with one click, or **Share with someone…** (creates a shared space, adds them, and switches you into it). No trip through the portal.
 - **OpenAI API keys as shared logins** (Admin → Shared logins → OpenAI API key, or `paseo-together add-login openai-key <name> <file>`): delivered to every environment as Codex's API-key login. A Codex login a person made themselves is never overwritten or removed. (A ChatGPT-subscription Codex login still cannot be shared: it uses rotating tokens.)

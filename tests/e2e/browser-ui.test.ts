@@ -52,10 +52,10 @@ test("stock Paseo web UI connects through the gateway after sign-in with no manu
     assert.ok(await p.evaluate(() => !!document.querySelector('[role=dialog] a[href="/_pt/"]')), "the account/admin link is in the panel");
     // (the stock app swallows Escape at the window level, so closing is by the tab again or a click elsewhere)
     await p.click('button[aria-label^="Paseo Together"]');
-    assert.equal(await p.evaluate(() => !!document.querySelector('[role=dialog][aria-label="Switch space"]')), false, "the tab closes the panel");
-    await p.click('button[aria-label^="Paseo Together"]'); await p.waitForSelector('[role=dialog][aria-label="Switch space"]');
+    assert.equal(await p.evaluate(() => !!document.querySelector('[role=dialog][aria-label="Paseo Together"]')), false, "the tab closes the panel");
+    await p.click('button[aria-label^="Paseo Together"]'); await p.waitForSelector('[role=dialog][aria-label="Paseo Together"]');
     await p.mouse.click(300, 400);
-    assert.equal(await p.evaluate(() => !!document.querySelector('[role=dialog][aria-label="Switch space"]')), false, "a click elsewhere closes the panel");
+    assert.equal(await p.evaluate(() => !!document.querySelector('[role=dialog][aria-label="Paseo Together"]')), false, "a click elsewhere closes the panel");
     // sign-out must leave nothing of this user's Paseo state in the browser (shared computers)
     await p.goto(base + "/_pt/"); await p.waitForSelector("aside >> text=Sign out"); await p.click("aside >> text=Sign out"); await p.waitForSelector("#u");
     assert.equal(await p.evaluate(() => localStorage.getItem("@paseo:daemon-registry")), null, "the host list is cleared on sign-out");

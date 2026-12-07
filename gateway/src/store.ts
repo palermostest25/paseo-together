@@ -147,6 +147,20 @@ export class Store {
     return (this.db.prepare("SELECT COUNT(*) AS c FROM users WHERE role='admin' AND disabled=0").get() as { c: number }).c;
   }
 
+  // ---- team mode: project sharing ----
+  projectMembers(root: string): number[] {
+    return (this.db.prepare("SELECT user_id FROM project_access WHERE root = ? ORDER BY user_id").all(root) as { user_id: number }[]).map((r) => r.user_id);
+  }
+  setProjectMembers(root: string, userIds: number[]): void {
+    this.db.prepare("DELETE FROM project_access WHERE root = ?").run(root);
+    for (const u of new Set(userIds)) if (this.getUser(u)) this.db.prepare("INSERT INTO project_access (root, user_id) VALUES (?,?)").run(root, u);
+  }
+  /** The person unshared projects belong to: the longest-standing active administrator. */
+  ownerUserId(): number {
+    const r = this.db.prepare("SELECT id FROM users WHERE role = 'admin' AND disabled = 0 ORDER BY id LIMIT 1").get() as { id: number } | undefined;
+    return r?.id ?? 0;
+  }
+
   // ---- team credentials (metadata only; secrets live in the vault) ----
   private credentialFrom(r: Row): CredentialRow {
     const users = (this.db.prepare("SELECT user_id FROM credential_grants WHERE credential_id = ? ORDER BY user_id").all(r.id as number) as { user_id: number }[]).map((x) => x.user_id);

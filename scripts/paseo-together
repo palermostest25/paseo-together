@@ -10,6 +10,8 @@
 #   sudo paseo-together config                   show settings;  config set KEY=VALUE [KEY=VALUE...]  (restarts the gateway)
 #   sudo paseo-together backup [dir]
 #   sudo paseo-together logs [gateway|backends|provision]
+#   sudo paseo-together team on|off              one shared Paseo for everyone; each account sees only the projects shared with it
+#   sudo paseo-together upgrade [version]        download the latest release, verify it, install it
 #   sudo paseo-together version
 set -euo pipefail
 ENV=/etc/paseo-together/gateway.env
@@ -41,6 +43,12 @@ doctor() {
     case "$pub" in https://*)
       if curl -fsS --max-time 8 "$pub/_pt/readyz" >/dev/null 2>&1; then ok "public address reachable: $pub"; else warn "public address not reachable from this host: $pub (tunnel/DNS/or this host cannot resolve it)"; fi;;
     esac
+  fi
+  if [ -n "$(val PT_TEAM_URL)" ]; then
+    echo; echo "Team mode (shared Paseo at $(val PT_TEAM_URL))"
+    curl -fsS --max-time 5 "$(val PT_TEAM_URL)/api/health" >/dev/null 2>&1 && ok "shared Paseo answers" || bad "shared Paseo does not answer"
+    [ -s /var/lib/paseo-together/team/local-credential ] && ok "gateway has the Paseo credential" || bad "credential missing (sudo systemctl restart paseo-together-team)"
+    systemctl is-active --quiet paseo-together-team.path && ok "watching for Paseo restarts" || bad "paseo-together-team.path not active"
   fi
   echo; echo "People"
   cli list-users 2>/dev/null | sed 's/^/    /' || bad "cannot read users"
@@ -79,6 +87,55 @@ config_set() {
   echo "saved (previous settings kept in $ENV.bak). Gateway restarted."
 }
 
+team_on() {
+  local user home listen port
+  user="$(systemctl show paseo.service -p User --value)"; user="${user:-paseo}"
+  home="$(systemctl show paseo.service -p Environment --value | tr ' ' '\n' | sed -n 's/^PASEO_HOME=//p')"
+  home="${home:-$(getent passwd "$user" | cut -d: -f6)/.paseo}"
+  [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ && "$home" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "unexpected Paseo user/home: $user $home" >&2; exit 1; }
+  listen="$(runuser -u "$user" -- node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).daemon?.listen||"")' "$home/config.json")"
+  port="${listen##*:}"; [[ "$port" =~ ^[0-9]+$ ]] || port=6767
+  curl -fsS --max-time 5 "http://127.0.0.1:$port/api/health" >/dev/null || { echo "Your Paseo does not answer on 127.0.0.1:$port. Is paseo.service running?" >&2; exit 1; }
+  printf 'TEAM_USER=%s\nTEAM_HOME=%s\n' "$user" "$home" > /etc/paseo-together/team.conf
+  cat > /etc/systemd/system/paseo-together-team.service <<UNIT
+[Unit]
+Description=Paseo Together: hand the shared Paseo's local credential to the gateway
+After=paseo.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $CUR/scripts/team-credential.sh
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  cat > /etc/systemd/system/paseo-together-team.path <<UNIT
+[Unit]
+Description=Paseo Together: watch for the shared Paseo restarting
+
+[Path]
+PathChanged=$home/local-credential
+Unit=paseo-together-team.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now paseo-together-team.path >/dev/null 2>&1
+  systemctl enable paseo-together-team.service >/dev/null 2>&1
+  systemctl restart paseo-together-team.service
+  config_set "PT_TEAM_URL=http://127.0.0.1:$port"
+  echo
+  echo "Team mode is ON. Everyone uses your Paseo (user '$user'): its projects, chats and Claude/Codex/GitHub logins."
+  echo "Existing projects are visible only to the first administrator until shared (the green P tab inside Paseo)."
+}
+team_off() {
+  config_set "PT_TEAM_URL="
+  systemctl disable --now paseo-together-team.path paseo-together-team.service >/dev/null 2>&1 || true
+  rm -f /var/lib/paseo-together/team/local-credential
+  echo "Team mode is OFF (private environments per person again)."
+}
+
 cmd="${1:-help}"; shift || true
 case "$cmd" in
   doctor|status) doctor;;
@@ -88,7 +145,9 @@ case "$cmd" in
     cli add-login "$1" "$2" - < "$3"; systemctl kill --kill-whom=main -s HUP paseo-together-gateway 2>/dev/null || true;;
   config) if [ "${1:-}" = set ]; then shift; config_set "$@"; else grep -vE '^\s*$' "$ENV"; fi;;
   backup) bash "$CUR/scripts/backup.sh" "$@";;
+  team) case "${1:-}" in on) team_on;; off) team_off;; *) echo "usage: paseo-together team on|off" >&2; exit 2;; esac;;
+  upgrade) bash "$CUR/scripts/upgrade.sh" "$@";;
   logs) case "${1:-gateway}" in gateway) journalctl -u paseo-together-gateway -n 80 --no-pager;; backends) journalctl -u 'paseo-together-backend@*' -n 80 --no-pager;; provision) journalctl -u paseo-together-provision -n 80 --no-pager;; *) echo "gateway|backends|provision" >&2; exit 2;; esac;;
   version) cat "$CUR/VERSION";;
-  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; [ "$cmd" = help ] || exit 2;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; [ "$cmd" = help ] || exit 2;;
 esac

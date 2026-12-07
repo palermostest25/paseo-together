@@ -45,3 +45,10 @@
 * **Deliberate trade-off:** anyone with access can read the token from inside their environment (their agents run commands there). This is inherent to sharing a login. Mitigations: admin-controlled per-person access, immediate removal on revoke, write-only storage, and the instruction to also revoke the token at the provider when someone must be cut off.
 * **Not exposed:** secrets are never returned by any API, never in the DB (only a short hint), audit log or logs; the vault is 0600 in a 0700 directory owned by the gateway user; non-admins cannot list or change logins; the worker accepts only the two known variable names and token-shaped values and never echoes values in errors.
 * **Residual risks:** the control socket carries the secret to the intended worker only (HMAC-authenticated per backend) on the local machine; a compromised gateway user or root can read the vault (same as the database); backups contain the vault (encrypt them).
+
+## Team mode (v0.5.0)
+Deliberately NOT isolation. All accounts drive one daemon as one Unix user with its owner permissions; the gateway only filters what each
+account is shown and refuses requests naming another's project, workspace or chat. Any member can read other projects through a terminal
+or an agent, use every provider and Git login, and change daemon settings. Use it only for people you trust with the whole machine.
+The gateway holds a copy of the daemon's local credential (0640 root:pt-gateway); browsers and apps never receive it.
+Filtering is tied to Paseo's 0.19 protocol: after a Paseo upgrade, check that a second account still sees only its own projects.

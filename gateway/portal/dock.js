@@ -101,20 +101,54 @@
   }
   function inputStyle() { return { width: "100%", boxSizing: "border-box", padding: "9px 10px", borderRadius: "8px", border: `1px solid ${C.line}`, background: "transparent", color: C.fg, font: `400 14px ${FONT}` }; }
 
+  // Team mode: one shared Paseo; this panel chooses who sees each project.
+  function projectEditor(body, team, project) {
+    const boxes = team.people.map((u) => ({ u, box: h("input", { type: "checkbox", checked: project.members.includes(u.id), style: { margin: "0", accentColor: C.accent } }) }));
+    const status = h("p", { role: "status", style: { margin: "4px 12px", color: C.muted, font: `400 12px ${FONT}` } });
+    for (const { box } of boxes) box.addEventListener("change", async () => {
+      const userIds = boxes.filter((b) => b.box.checked).map((b) => b.u.id);
+      status.style.color = C.muted; status.textContent = "Saving…";
+      try {
+        await api("POST", "/team/share", { root: project.root, userIds });
+        project.members = userIds; status.textContent = "Saved.";
+        if (!userIds.includes(team.me)) location.assign("/");
+      } catch (e) { box.checked = !box.checked; status.style.color = "#e5484d"; status.textContent = e.message; }
+    });
+    return h("div", {}, h("div", { style: { padding: "2px 12px 4px", font: `600 14px ${FONT}`, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, title: project.root }, project.name),
+      boxes.map(({ u, box }) => hover(h("label", { style: rowStyle }, box, h("span", { style: { flex: "1" } }, u.displayName || u.username), h("span", { style: { color: C.muted, font: `400 12px ${FONT}` } }, u.id === team.me ? "you" : "@" + u.username)))), status);
+  }
+  const heading = (t) => h("div", { style: { padding: "4px 12px 8px", color: C.muted, font: `600 11px ${FONT}`, letterSpacing: ".06em", textTransform: "uppercase" } }, t);
+  const rule = () => h("div", { style: { height: "1px", background: C.line, margin: "6px 0" } });
+  function renderTeam(body, team) {
+    const current = team.projects.find((p) => p.root === team.current);
+    const others = team.projects.filter((p) => p !== current);
+    const slot = h("div", {});
+    if (current) slot.append(projectEditor(body, team, current));
+    else slot.append(h("p", { style: { margin: "0 12px 6px", color: C.muted, font: `400 13px ${FONT}` } }, team.projects.length ? "Open a project (or pick one below) to choose who can see it." : "No projects yet. Add one in Paseo; it will be yours until you share it."));
+    const list = others.map((p) => hover(h("button", { type: "button", style: rowStyle, onclick: () => { body.replaceChildren(heading("Who can see it"), projectEditor(body, team, p), rule(), hover(h("button", { type: "button", style: { ...rowStyle, color: C.muted }, onclick: () => renderTeam(body, team) }, "Back"))); } },
+      h("span", { style: { flex: "1", minWidth: "0", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, p.name), h("span", { style: { color: C.muted, font: `400 12px ${FONT}` } }, p.members.length > 1 ? "shared" : "only " + (p.members[0] === team.me ? "you" : "them")))));
+    body.replaceChildren(...[heading(current ? "Share this project" : "Your projects"), slot, list.length ? rule() : null, list.length && current ? heading("Other projects") : null, h("div", { style: { maxHeight: "32vh", overflow: "auto" } }, list), rule(),
+      hover(h("a", { href: "/_pt/", style: { ...rowStyle, color: C.muted, font: `400 13px ${FONT}` } }, "Account, apps & admin"))].filter(Boolean));
+  }
+  async function teamState() {
+    const ws = /\/workspace\/([^/?#]+)/.exec(location.pathname);
+    return api("GET", "/team" + (ws ? "?workspace=" + encodeURIComponent(decodeURIComponent(ws[1])) : ""));
+  }
+
   async function open() {
     if (panel) return close();
     tab.setAttribute("aria-expanded", "true");
     const body = h("div", { style: { padding: "8px 4px" } }, h("p", { style: { margin: "8px 12px", color: C.muted, font: `400 13px ${FONT}` } }, "Loading…"));
-    panel = h("div", { role: "dialog", "aria-label": "Switch space", style: { position: "fixed", right: "34px", top: "30%", width: "300px", maxWidth: "calc(100vw - 48px)", maxHeight: "70vh", overflow: "auto", zIndex: "2147483001",
+    panel = h("div", { role: "dialog", "aria-label": "Paseo Together", style: { position: "fixed", right: "34px", top: "30%", width: "300px", maxWidth: "calc(100vw - 48px)", maxHeight: "70vh", overflow: "auto", zIndex: "2147483001",
       background: C.bg, color: C.fg, border: `1px solid ${C.line}`, borderRadius: "12px", boxShadow: "0 12px 40px rgba(0,0,0,.4)", fontFamily: FONT } }, body);
     document.body.appendChild(panel);
     panel.setAttribute("tabindex", "-1"); panel.style.outline = "none"; panel.focus(); // keys go to the panel first, so the app's own shortcuts cannot swallow Escape
     panel.addEventListener("keydown", onKey);
     document.addEventListener("keydown", onKey, true); document.addEventListener("pointerdown", onOutside, true);
-    try { await load(); render(body); } catch (e) { body.replaceChildren(h("p", { style: { margin: "8px 12px", color: "#e5484d", font: `400 13px ${FONT}` } }, "Could not load: " + e.message), hover(h("a", { href: "/_pt/", style: rowStyle }, "Open account page"))); }
+    try { await load(); if (me.team) renderTeam(body, await teamState()); else render(body); } catch (e) { body.replaceChildren(h("p", { style: { margin: "8px 12px", color: "#e5484d", font: `400 13px ${FONT}` } }, "Could not load: " + e.message), hover(h("a", { href: "/_pt/", style: rowStyle }, "Open account page"))); }
   }
 
-  tab = h("button", { type: "button", title: "Paseo Together: switch space, share, account", "aria-label": "Paseo Together: switch space, share, account", "aria-haspopup": "dialog", "aria-expanded": "false", onclick: open,
+  tab = h("button", { type: "button", title: "Paseo Together: share projects, account", "aria-label": "Paseo Together: share projects, account", "aria-haspopup": "dialog", "aria-expanded": "false", onclick: open,
     style: { position: "fixed", right: "0", top: "38%", zIndex: "2147483000", width: "22px", height: "44px", borderRadius: "10px 0 0 10px", border: "0", padding: "0", display: "flex", alignItems: "center", justifyContent: "center",
       background: "#20744A", color: "#fff", font: `700 13px ${FONT}`, cursor: "pointer", boxShadow: "0 2px 10px rgba(0,0,0,.35)", opacity: ".5", transition: "opacity .15s, width .15s" } }, "P");
   const on = () => { tab.style.opacity = "1"; tab.style.width = "28px"; };

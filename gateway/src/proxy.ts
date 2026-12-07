@@ -70,7 +70,7 @@ export function rewriteConnectionHint(html: string, hint: ConnectionHint): strin
   return /<\/head>/i.test(html) ? html.replace(/<\/head>/i, () => `${tag}</head>`) : tag + html;
 }
 
-export function proxyHttp(req: IncomingMessage, res: ServerResponse, backend: Backend, secret: string, opts: { dock?: boolean; hint?: ConnectionHint } = {}): void {
+export function proxyHttp(req: IncomingMessage, res: ServerResponse, backend: Pick<Backend, "url">, secret: string | null, opts: { dock?: boolean; hint?: ConnectionHint } = {}): void {
   const target = new URL(backend.url);
   const headers: http.OutgoingHttpHeaders = {};
   for (const [k, v] of Object.entries(req.headers)) {
@@ -79,7 +79,7 @@ export function proxyHttp(req: IncomingMessage, res: ServerResponse, backend: Ba
     headers[lk] = v;
   }
   headers.host = target.host;
-  headers.authorization = `Bearer ${secret}`;
+  if (secret) headers.authorization = `Bearer ${secret}`;
   if (opts.dock) headers["accept-encoding"] = "identity"; // we may rewrite the HTML, so do not accept compressed bodies
   if (req.headers["content-length"]) headers["content-length"] = req.headers["content-length"];
   const up = http.request(

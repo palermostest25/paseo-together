@@ -8,7 +8,7 @@ test("upgrading from schema 3 keeps every shared login and who it was granted to
   db.exec("PRAGMA foreign_keys = ON");
   // build the exact v3 schema by running migrations, then rewind the marker to 3 and put data in
   migrate(db);
-  db.exec("DELETE FROM schema_migrations WHERE version = 4");
+  db.exec("DELETE FROM schema_migrations WHERE version >= 4"); db.exec("DROP TABLE project_access");
   db.exec(`DROP TABLE credential_grants; DROP TABLE credentials;
     CREATE TABLE credentials (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, kind TEXT NOT NULL CHECK (kind IN ('claude_token','anthropic_api_key')), hint TEXT NOT NULL, everyone INTEGER NOT NULL DEFAULT 0, created_by INTEGER REFERENCES users(id) ON DELETE SET NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE credential_grants (credential_id INTEGER NOT NULL REFERENCES credentials(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY (credential_id, user_id));

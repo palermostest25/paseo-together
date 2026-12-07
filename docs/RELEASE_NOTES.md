@@ -1,3 +1,10 @@
+## Paseo Together v0.5.0
+
+**Team mode:** one shared Paseo (your existing one, with its logins), and each account sees only the projects shared with it. Install and switch on:
+`curl -fsSL https://github.com/palermostest25/paseo-together/releases/latest/download/upgrade.sh | sudo bash -s -- --team`
+Verified against Paseo 0.19.2 with real daemons, Paseo's client library and the stock web UI in Chromium. Not verified: the systemd units added by `team on` (they need root), native app binaries.
+Also: upgrades now restart private environments so they run the new code.
+
 ## Paseo Together v0.4.0
 
 In-app space switcher (the "P" tab) with one-click "Share with someone…"; OpenAI API keys as shared logins for Codex; migration 4. Earlier notes follow.

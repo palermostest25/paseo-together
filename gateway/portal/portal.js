@@ -185,7 +185,7 @@
     return { page: known.includes(page) ? page : "projects", sub: sub || "" };
   }
   function shell(current, content) {
-    const items = NAV.slice();
+    const items = NAV.filter(([key]) => !(me.team && key === "github")); // team mode: GitHub is whatever the shared Paseo is signed in to
     if (me.user.role === "admin") items.push(["admin", "Admin", "shield"]);
     const nav = el("nav", { class: "nav", "aria-label": "Sections" }, items.map(([key, label, ic]) =>
       el("a", { href: "#/" + key, ...(key === current ? { "aria-current": "page" } : {}) }, icon(ic), el("span", {}, label))));
@@ -249,6 +249,28 @@
         el("button", { class: "btn primary", disabled: !s.ready, onclick: act(async () => { const switching = !s.active; await api("POST", "/spaces/open", { spaceId: s.id }); if (switching) await wipeAppStorage(); location.assign("/"); }, err) }, s.ready ? "Open" : "Preparing…")));
   }
 
+  // ---------- team mode: one shared Paseo, projects shared person by person ----------
+  function shareDialog(team, project) {
+    const dlg = el("dialog"); const err = el("p", { class: "err", role: "alert" });
+    const close = () => { if (dlg.open) dlg.close(); dlg.remove(); };
+    const boxes = team.people.map((u) => ({ u, box: el("input", { type: "checkbox", value: String(u.id), checked: project.members.includes(u.id) }) }));
+    const form = el("form", { onsubmit: act(async () => {
+      await api("POST", "/team/share", { root: project.root, userIds: boxes.filter((b) => b.box.checked).map((b) => b.u.id) });
+      close(); toast("Saved"); await render();
+    }, err) },
+      el("h2", {}, "Who can see " + project.name + "?"),
+      el("div", { class: "checks" }, boxes.map(({ u, box }) => el("label", { class: "check" }, box, el("span", {}, u.displayName, el("span", { class: "muted small" }, " @" + u.username))))),
+      err, el("div", { class: "actions" }, el("button", { class: "btn ghost", type: "button", onclick: close }, "Cancel"), el("button", { class: "btn primary", type: "submit" }, "Save")));
+    dlg.append(form); document.body.append(dlg); dlg.showModal();
+  }
+  async function teamProjectsPage() {
+    const t = await api("GET", "/team");
+    const names = (ids) => ids.map((id) => (id === t.me ? "you" : (t.people.find((p) => p.id === id) || {}).displayName || "someone")).join(", ");
+    return [head("Projects", "One Paseo for everyone. You only see the projects shared with you.", el("a", { class: "btn primary", href: "/" }, "Open Paseo")),
+      el("div", { class: "card" }, t.projects.length ? t.projects.map((p) => el("div", { class: "item" }, el("div", { class: "grow" }, el("div", { class: "title" }, p.name), el("div", { class: "sub" }, "Seen by " + names(p.members))),
+        el("button", { class: "btn sm", onclick: () => shareDialog(t, p) }, "Share"))) : el("div", { class: "empty" }, "Open Paseo once and your projects appear here."))];
+  }
+
   function projectsPage() {
     const mine = me.spaces.filter((s) => s.kind === "personal");
     const shared = me.spaces.filter((s) => s.kind === "shared");
@@ -277,7 +299,7 @@
     const label = el("input", { name: "label", placeholder: "Name, e.g. Sam's iPhone", maxlength: 60, required: true });
     const list = el("div", { class: "card" });
     const renderList = (ts) => list.replaceChildren(...(ts.length ? ts.map((t) => el("div", { class: "item" },
-      el("div", { class: "grow" }, el("div", { class: "title" }, t.label), el("div", { class: "sub" }, t.spaceName + " · " + (t.lastUsedAt ? "last used " + ago(t.lastUsedAt) : "never used"))),
+      el("div", { class: "grow" }, el("div", { class: "title" }, t.label), el("div", { class: "sub" }, (me.team ? "" : t.spaceName + " · ") + (t.lastUsedAt ? "last used " + ago(t.lastUsedAt) : "never used"))),
       el("button", { class: "btn danger sm", onclick: act(async () => {
         if (!(await confirmAsk("Revoke \"" + t.label + "\"?", "That device is signed out immediately.", "Revoke"))) return;
         await api("DELETE", "/app-tokens/" + t.id); await refresh(); toast("Revoked");
@@ -285,12 +307,12 @@
     const refresh = async () => { renderList((await api("GET", "/app-tokens")).tokens); slot.replaceChildren(); };
     renderList(tokens);
     const form = el("form", { onsubmit: act(async () => {
-      const r = await api("POST", "/app-tokens", { spaceId: Number(sel.value), label: label.value }); label.value = "";
+      const r = await api("POST", "/app-tokens", { spaceId: Number(me.team ? me.spaces.find((x) => x.kind === "personal").id : sel.value), label: label.value }); label.value = "";
       const field = el("input", { readonly: true, value: r.token, "aria-label": "App password" });
       slot.replaceChildren(el("div", { class: "callout" }, el("strong", {}, "Your new app password"), el("p", { class: "muted small" }, "Copy it now. It will not be shown again."),
         el("div", { class: "copyrow" }, field, el("button", { type: "button", class: "btn", onclick: () => { field.select(); copy(r.token, "App password"); } }, "Copy"))));
       renderList((await api("GET", "/app-tokens")).tokens);
-    }, err) }, el("label", {}, "Space it can open"), sel, el("label", {}, "Device name"), label, err, el("button", { class: "btn primary", type: "submit" }, "Create app password"));
+    }, err) }, ...(me.team ? [] : [el("label", {}, "Space it can open"), sel]), el("label", {}, "Device name"), label, err, el("button", { class: "btn primary", type: "submit" }, "Create app password"));
     return [head("Apps & devices", "Use the Paseo mobile and desktop apps, or app.paseo.sh, with your account."),
       el("div", { class: "card pad" }, el("strong", {}, "Add this server to a Paseo app"),
         el("ol", { class: "steps" }, el("li", {}, "In the Paseo app choose ", el("b", {}, "Add host → Direct connection"), "."),
@@ -500,7 +522,7 @@
   async function adminPage(sub) {
     const content = [];
     const cur = (k) => (sub === k || (k === "people" && sub !== "activity" && sub !== "logins") ? { "aria-current": "page" } : {});
-    const tabs = el("div", { class: "tabs" }, el("a", { href: "#/admin", ...cur("people") }, "People"), el("a", { href: "#/admin/logins", ...cur("logins") }, "Shared logins"), el("a", { href: "#/admin/activity", ...cur("activity") }, "Activity"));
+    const tabs = el("div", { class: "tabs" }, el("a", { href: "#/admin", ...cur("people") }, "People"), me.team ? null : el("a", { href: "#/admin/logins", ...cur("logins") }, "Shared logins"), el("a", { href: "#/admin/activity", ...cur("activity") }, "Activity"));
     if (sub === "activity") await adminActivity(content); else if (sub === "logins") await adminLogins(content); else await adminUsers(content);
     return [content[0], tabs, ...content.slice(1)];
   }
@@ -518,7 +540,7 @@
     document.title = titles[r.page] + " · Paseo Together";
     let content;
     try {
-      content = r.page === "devices" ? await devicesPage() : r.page === "github" ? await githubPage() : r.page === "account" ? await accountPage() : r.page === "admin" ? await adminPage(r.sub) : projectsPage();
+      content = r.page === "devices" ? await devicesPage() : r.page === "github" ? await githubPage() : r.page === "account" ? await accountPage() : r.page === "admin" ? await adminPage(r.sub) : me.team ? await teamProjectsPage() : projectsPage();
     } catch (e) {
       if (e.status === 401) { await boot(); return; }
       content = [head(titles[r.page]), el("div", { class: "card empty" }, e.message)];

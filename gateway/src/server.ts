@@ -1,3 +1,4 @@
+import { ProjectIndex, relayTeamWebSocket, normRoot, type Viewer } from "./team.ts";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
@@ -16,7 +17,7 @@ import { BackendRegistry, ProvisionQueue } from "./backends.ts";
 import { WorkerHub } from "./workerctl.ts";
 import { CredentialVault } from "./vault.ts";
 import { CredentialService, hintOf, validateSecret } from "./credentials.ts";
-import { LiveRegistry, isBlockedBackendPath, isSafeRequestTarget, hintFor, proxyHttp, proxyWebSocket, rejectWebSocket } from "./proxy.ts";
+import { LiveRegistry, isBlockedBackendPath, isSafeRequestTarget, hintFor, proxyHttp, proxyWebSocket, rejectWebSocket, type ConnectionHint } from "./proxy.ts";
 
 export interface GatewayConfig {
   dbPath: string;
@@ -35,6 +36,8 @@ export interface GatewayConfig {
   sweepIntervalMs?: number;
   credentialsDir?: string; // private directory for team-credential secrets (default: <db dir>/credentials)
   credentialSyncMs?: number;
+  teamUrl?: string; // team mode: everyone uses this one Paseo and sees only the projects shared with them
+  teamCredentialFile?: string; // copy of that Paseo's local credential (kept fresh by paseo-together-team.path)
 }
 
 export function configFromEnv(env = process.env): GatewayConfig {
@@ -54,6 +57,8 @@ export function configFromEnv(env = process.env): GatewayConfig {
     secretsRoot: env.PT_SECRETS_ROOT ?? "/var/lib/paseo-together/secrets",
     controlSocket: env.PT_CONTROL_SOCKET ?? "/run/paseo-together/gateway-control.sock",
     queueDir: env.PT_QUEUE_DIR ?? "/var/lib/paseo-together/provision-queue",
+    teamUrl: env.PT_TEAM_URL || undefined,
+    teamCredentialFile: env.PT_TEAM_CREDENTIAL ?? "/var/lib/paseo-together/team/local-credential",
     credentialsDir: env.PT_CREDENTIALS_DIR ?? join(env.PT_DB ? dirname(env.PT_DB) : state, "credentials"),
   };
 }
@@ -248,6 +253,24 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
     return backend && secret ? { backend, secret } : null;
   };
 
+  // ---------- team mode ----------
+  const team = config.teamUrl ? { url: config.teamUrl, index: new ProjectIndex() } : null;
+  const teamCredential = (): string | null => {
+    try { return readFileSync(config.teamCredentialFile ?? "", "utf8").trim() || null; } catch { return null; }
+  };
+  const canSeeProject = (userId: number, root: string): boolean => {
+    const members = store.projectMembers(root);
+    return members.length ? members.includes(userId) : userId === store.ownerUserId();
+  };
+  const viewerFor = (userId: number): Viewer => ({ isOwner: () => userId === store.ownerUserId(), canSee: (root) => canSeeProject(userId, root) });
+  const teamRelay = (req: IncomingMessage, socket: Duplex, head: Buffer, meta: { sessionId: number | null; tokenId: number | null; userId: number }, echoProtocol?: string): void =>
+    relayTeamWebSocket(req, socket, head, {
+      url: team!.url, credential: teamCredential, index: team!.index, viewer: viewerFor(meta.userId), live, meta: { ...meta, spaceId: 0 }, echoProtocol,
+      claim: (root) => { if (!store.projectMembers(root).length) { store.setProjectMembers(root, [meta.userId]); store.audit(meta.userId, "project.created", root, null); } },
+    });
+  const teamHttp = (req: IncomingMessage, res: ServerResponse, opts: { dock?: boolean; hint?: ConnectionHint } = {}): void =>
+    proxyHttp(req, res, { url: team!.url }, (req.url ?? "").split("?")[0] === "/api/status" ? teamCredential() : null, opts);
+
   const closeLive = (pred: (c: { sessionId: number | null; tokenId: number | null; userId: number; spaceId: number }) => boolean, reason: string): void => {
     live.closeWhere(pred, reason);
   };
@@ -316,6 +339,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
         csrf: a.session.csrfToken,
         mustChangePassword: a.user.mustChangePassword,
         sharedLogins: store.credentialsForUser(a.user.id).map((c) => ({ name: c.name, kind: c.kind })),
+        team: !!team,
         spaces,
       });
     }
@@ -382,6 +406,45 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
         store.audit(a.user.id, "github.identity", null, ip);
         return sendJson(res, 200, { ok: true });
       }
+    }
+
+    // ---- team mode: projects and who they are shared with ----
+    if (path === "/team" && method === "GET") {
+      if (!team) return sendJson(res, 200, { enabled: false });
+      const viewer = viewerFor(a.user.id);
+      const current = team.index.rootOfWorkspace(url.searchParams.get("workspace") ?? "") ?? null;
+      return sendJson(res, 200, {
+        enabled: true,
+        me: a.user.id,
+        owner: store.ownerUserId(),
+        people: store.listUsers().filter((u) => !u.disabled).map((u) => ({ id: u.id, username: u.username, displayName: u.displayName })),
+        current: current && viewer.canSee(current) ? current : null,
+        projects: team.index.list().filter((p) => viewer.canSee(p.root)).map((p) => {
+          const members = store.projectMembers(p.root);
+          return { ...p, members: members.length ? members : [store.ownerUserId()] };
+        }),
+      });
+    }
+    if (path === "/team/share" && method === "POST") {
+      if (!team) throw new HttpError(404, "Not found");
+      const b = await readJson(req);
+      const root = normRoot(str(b.root, 4096));
+      if (!team.index.hasRoot(root) || !canSeeProject(a.user.id, root)) throw new HttpError(404, "No such project.");
+      if (!Array.isArray(b.userIds) || b.userIds.length > 50) throw new HttpError(400, "Invalid input");
+      const next = [...new Set(b.userIds as unknown[])].map((x) => {
+        const u = Number.isInteger(x) ? store.getUser(x as number) : null;
+        if (!u) throw new HttpError(400, "Unknown person.");
+        return u.id;
+      });
+      if (!next.length) throw new HttpError(400, "At least one person must keep the project.");
+      const owner = store.ownerUserId();
+      if (a.user.id !== owner && canSeeProject(owner, root) && !next.includes(owner)) throw new HttpError(403, "Only they can remove themselves from this project.");
+      const before = store.listUsers().filter((u) => canSeeProject(u.id, root)).map((u) => u.id);
+      store.setProjectMembers(root, next.length === 1 && next[0] === store.ownerUserId() ? [] : next);
+      const changed = new Set(store.listUsers().filter((u) => canSeeProject(u.id, root) !== before.includes(u.id)).map((u) => u.id));
+      store.audit(a.user.id, "project.shared", root, ip, { people: next.length });
+      closeLive((c) => c.spaceId === 0 && changed.has(c.userId), "refresh"); // their Paseo reconnects and shows the new list
+      return sendJson(res, 200, { ok: true });
     }
 
     // ---- spaces ----
@@ -656,8 +719,9 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
               bearerCors(req, res);
               return sendJson(res, 401, { error: "Unauthorized" });
             }
-            const target = targetForSpace(t.spaceId);
             bearerCors(req, res);
+            if (team) return teamHttp(req, res);
+            const target = targetForSpace(t.spaceId);
             if (!target) throw new HttpError(503, "This environment is still being prepared.");
             return proxyHttp(req, res, target.backend, target.secret);
           }
@@ -666,6 +730,14 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
           return sendJson(res, 401, { error: "Not signed in." });
         }
         if (!SAFE_METHODS.has(req.method ?? "") && !originOk(req)) throw new HttpError(403, "Bad origin");
+        const hint = wantsHtml ? hintFor(config.publicUrl, String(req.headers.host ?? "")) : undefined;
+        if (team) {
+          if (a.user.mustChangePassword) {
+            if (wantsHtml) return serveAsset(res, "portal.html");
+            throw new HttpError(403, "Choose your own password first.");
+          }
+          return teamHttp(req, res, { dock: wantsHtml, hint });
+        }
         const target = backendFor(a);
         if (target instanceof HttpError) {
           if (wantsHtml) {
@@ -699,6 +771,10 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
       if (a) {
         // Cookie session = ambient credential => same-origin is mandatory (browsers always send Origin on WebSocket).
         if (!originOk(req)) return reject(socket, 403, "Forbidden");
+        if (team) {
+          if (a.user.mustChangePassword) return reject(socket, 403, "Forbidden");
+          return teamRelay(req, socket, head, { sessionId: a.session.id, tokenId: null, userId: a.user.id });
+        }
         const target = backendFor(a);
         if (target instanceof HttpError) return reject(socket, target.status === 503 ? 503 : 403, "Forbidden");
         return proxyWebSocket(req, socket, head, target.backend, target.secret, live, { sessionId: a.session.id, tokenId: null, userId: a.user.id, spaceId: target.spaceId });
@@ -707,6 +783,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
       const b = bearerOf(req);
       const t = tokenAuth(req, b.token);
       if (t) {
+        if (team) return teamRelay(req, socket, head, { sessionId: null, tokenId: t.tokenId, userId: t.user.id }, b.protocol);
         const target = targetForSpace(t.spaceId);
         if (!target) return reject(socket, 503, "Service Unavailable");
         return proxyWebSocket(req, socket, head, target.backend, target.secret, live, { sessionId: null, tokenId: t.tokenId, userId: t.user.id, spaceId: t.spaceId }, b.protocol);
@@ -723,6 +800,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
     return live.closeWhere((c) => {
       const s = c.sessionId !== null ? store.isSessionLive(c.sessionId) : c.tokenId !== null ? store.isTokenLive(c.tokenId) : null;
       if (!s) return true;
+      if (c.spaceId === 0) return !team || store.getUser(s.userId)?.disabled !== false; // team-mode stream: the account just has to be active
       const space = store.getSpace(c.spaceId);
       const user = store.getUser(s.userId);
       if (!space || !user) return true;
