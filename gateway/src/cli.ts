@@ -4,7 +4,7 @@
 //   ptctl list-users
 //   ptctl set-role <username> admin|member     (rescue: regain an administrator)
 //   ptctl enable <username>
-//   ptctl add-login <claude|api-key> <name> <secret-file|->   (share a login with everyone; '-' reads stdin; delete the file afterwards)
+//   ptctl add-login <claude|api-key|openai-key> <name> <secret-file|->   (share a login with everyone; '-' reads stdin; delete the file afterwards)
 //   ptctl backup <dest.db>
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline";
@@ -81,9 +81,9 @@ async function main(): Promise<void> {
     store.audit(null, "user.enable.cli", user.username, null);
     console.log(`${user.username} enabled.`);
   } else if (cmd === "add-login") {
-    const kind = arg === "claude" ? "claude_token" : arg === "api-key" ? "anthropic_api_key" : null;
+    const kind = arg === "claude" ? "claude_token" : arg === "api-key" ? "anthropic_api_key" : arg === "openai-key" ? "openai_api_key" : null;
     const [name, file] = [process.argv[4], process.argv[5]];
-    if (!kind || !name || !file) throw new Error("usage: ptctl add-login <claude|api-key> <name> <secret-file>");
+    if (!kind || !name || !file) throw new Error("usage: ptctl add-login <claude|api-key|openai-key> <name> <secret-file>");
     const v = validateSecret(kind, readFileSync(file === "-" ? 0 : file, "utf8"));
     if ("error" in v) throw new Error(v.error);
     if (store.listCredentials().some((c) => c.name.toLowerCase() === name.toLowerCase())) throw new Error("A shared login with that name already exists.");
@@ -94,7 +94,7 @@ async function main(): Promise<void> {
   } else if (cmd === "list-users") {
     for (const u of store.listUsers()) console.log(`${u.username}\t${u.role}${u.disabled ? "\tdisabled" : ""}`);
   } else {
-    console.error("commands: create-admin <user> | reset-password <user> | set-role <user> admin|member | enable <user> | add-login <claude|api-key> <name> <file> | list-users | backup <dest>");
+    console.error("commands: create-admin <user> | reset-password <user> | set-role <user> admin|member | enable <user> | add-login <claude|api-key|openai-key> <name> <file> | list-users | backup <dest>");
     process.exit(2);
   }
 }

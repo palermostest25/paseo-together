@@ -54,3 +54,29 @@ test("hostile input is rejected and never echoed; a corrupt user file is not ove
   assert.equal(readFileSync(join(h, ".claude/settings.json"), "utf8"), "{ not json", "the user's file is left exactly as it was");
   rmSync(h, { recursive: true, force: true });
 });
+
+const OAI = "sk-proj-" + "D".repeat(40);
+test("an OpenAI key becomes Codex's API-key login (0600), is idempotent, and is removed when access is revoked", () => {
+  const h = mk();
+  assert.deepEqual(applyCredentialEnv(h, { CODEX_API_KEY: OAI }).applied, ["CODEX_API_KEY"]);
+  const p = join(h, ".codex/auth.json");
+  assert.deepEqual(JSON.parse(readFileSync(p, "utf8")), { auth_mode: "apikey", OPENAI_API_KEY: OAI });
+  assert.equal(statSync(p).mode & 0o777, 0o600);
+  assert.ok(!existsSync(join(h, ".claude/settings.json")) || !JSON.stringify(settings(h)).includes(OAI), "it is not leaked into Claude's settings");
+  applyCredentialEnv(h, { CODEX_API_KEY: OAI });
+  assert.deepEqual(applyCredentialEnv(h, {}).removed, ["CODEX_API_KEY"]);
+  assert.ok(!existsSync(p));
+  rmSync(h, { recursive: true, force: true });
+});
+
+test("a Codex login the person made themselves is never overwritten or removed", () => {
+  const h = mk(); mkdirSync(join(h, ".codex"), { recursive: true });
+  const mine = JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "mine" } });
+  writeFileSync(join(h, ".codex/auth.json"), mine);
+  const r = applyCredentialEnv(h, { CODEX_API_KEY: OAI });
+  assert.deepEqual(r.skipped, ["CODEX_API_KEY"]); assert.deepEqual(r.applied, []);
+  assert.equal(readFileSync(join(h, ".codex/auth.json"), "utf8"), mine);
+  applyCredentialEnv(h, {});
+  assert.equal(readFileSync(join(h, ".codex/auth.json"), "utf8"), mine);
+  rmSync(h, { recursive: true, force: true });
+});

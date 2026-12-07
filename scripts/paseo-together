@@ -5,7 +5,7 @@
 #   sudo paseo-together set-role <user> admin|member
 #   sudo paseo-together reset-password <user>
 #   sudo paseo-together enable <user>
-#   sudo paseo-together add-login claude <name> <token-file>   share a Claude token with everyone (also: api-key)
+#   sudo paseo-together add-login claude <name> <token-file>   share a Claude token with everyone (also: api-key, openai-key)
 #   sudo paseo-together list-users
 #   sudo paseo-together config                   show settings;  config set KEY=VALUE [KEY=VALUE...]  (restarts the gateway)
 #   sudo paseo-together backup [dir]
@@ -83,7 +83,7 @@ cmd="${1:-help}"; shift || true
 case "$cmd" in
   doctor|status) doctor;;
   create-admin|reset-password|set-role|enable|list-users) cli "$cmd" "$@";;
-  add-login) [ $# -eq 3 ] || { echo "usage: paseo-together add-login <claude|api-key> <name> <token-file>" >&2; exit 2; }
+  add-login) [ $# -eq 3 ] || { echo "usage: paseo-together add-login <claude|api-key|openai-key> <name> <token-file>" >&2; exit 2; }
     [ -r "$3" ] || { echo "cannot read $3" >&2; exit 1; }
     cli add-login "$1" "$2" - < "$3"; systemctl kill --kill-whom=main -s HUP paseo-together-gateway 2>/dev/null || true;;
   config) if [ "${1:-}" = set ]; then shift; config_set "$@"; else grep -vE '^\s*$' "$ENV"; fi;;

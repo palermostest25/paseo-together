@@ -428,16 +428,16 @@
   }
 
   // ---------- admin: shared logins ----------
-  const KIND_LABEL = { claude_token: "Claude subscription", anthropic_api_key: "Anthropic API key" };
+  const KIND_LABEL = { claude_token: "Claude subscription", anthropic_api_key: "Anthropic API key", openai_api_key: "OpenAI API key (Codex)" };
   function loginDialog(existing, users, done) {
     const dlg = el("dialog"); const err = el("p", { class: "err", role: "alert" });
     const close = () => { if (dlg.open) dlg.close(); dlg.remove(); };
     const name = el("input", { name: "name", placeholder: "e.g. Team Claude", maxlength: 40, required: true, value: existing ? existing.name : "", autocomplete: "off" });
-    const kind = el("select", { name: "kind", disabled: !!existing }, el("option", { value: "claude_token" }, "Claude subscription token"), el("option", { value: "anthropic_api_key" }, "Anthropic API key"));
+    const kind = el("select", { name: "kind", disabled: !!existing }, el("option", { value: "claude_token" }, "Claude subscription token"), el("option", { value: "anthropic_api_key" }, "Anthropic API key"), el("option", { value: "openai_api_key" }, "OpenAI API key (for Codex)"));
     if (existing) kind.value = existing.kind;
-    const secret = el("input", { name: "secret", type: "password", autocomplete: "off", autocapitalize: "none", spellcheck: "false", required: !existing, placeholder: existing ? "Leave empty to keep the current one" : "sk-ant-…" });
+    const secret = el("input", { name: "secret", type: "password", autocomplete: "off", autocapitalize: "none", spellcheck: "false", required: !existing, placeholder: existing ? "Leave empty to keep the current one" : "sk-…" });
     const hint = el("p", { class: "field-hint" });
-    const setHint = () => { hint.textContent = kind.value === "claude_token" ? "On any computer signed in to Claude Code with your subscription, run: claude setup-token. Paste the token it prints." : "From the Anthropic Console. Usage is billed to that account."; };
+    const setHint = () => { hint.textContent = kind.value === "claude_token" ? "On any computer signed in to Claude Code with your subscription, run: claude setup-token. Paste the token it prints." : kind.value === "openai_api_key" ? "An OpenAI API key (platform.openai.com/api-keys), used by Codex in everyone's environment. Usage is billed to that account; a ChatGPT subscription login cannot be shared this way." : "From the Anthropic Console. Usage is billed to that account."; };
     kind.addEventListener("change", setHint); setHint();
     const everyone = el("input", { type: "radio", name: "who", value: "everyone", checked: existing ? existing.everyone : true });
     const chosen = el("input", { type: "radio", name: "who", value: "chosen", checked: existing ? !existing.everyone : false });

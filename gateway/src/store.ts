@@ -19,7 +19,7 @@ export interface SpaceRow {
   backendRef: string;
   archived: boolean;
 }
-export type CredentialKind = "claude_token" | "anthropic_api_key";
+export type CredentialKind = "claude_token" | "anthropic_api_key" | "openai_api_key";
 export interface CredentialRow {
   id: number;
   name: string;

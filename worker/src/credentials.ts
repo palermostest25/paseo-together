@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 
@@ -9,10 +9,12 @@ import { join } from "node:path";
  * those when access is revoked; anything else the user keeps in that file is left alone.
  */
 export const MANAGED_KEYS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] as const;
+/** Codex does not read Claude's settings; it reads ~/.codex/auth.json. An OpenAI API key is delivered there, but only when the user has no login of their own. */
+export const CODEX_KEY = "CODEX_API_KEY";
 type ManagedKey = (typeof MANAGED_KEYS)[number];
 const VALUE_RE = /^[A-Za-z0-9._~+\-/=]{16,2048}$/; // tokens/API keys: no whitespace, quotes or control characters
 
-export interface ApplyResult { applied: string[]; removed: string[] }
+export interface ApplyResult { applied: string[]; removed: string[]; skipped?: string[] }
 
 function writeAtomic(path: string, data: string): void {
   const tmp = `${path}.${randomBytes(4).toString("hex")}.tmp`;
@@ -23,7 +25,13 @@ function writeAtomic(path: string, data: string): void {
 
 export function applyCredentialEnv(home: string, wanted: Record<string, unknown>): ApplyResult {
   const clean: Partial<Record<ManagedKey, string>> = {};
+  let codexKey: string | null = null;
   for (const [k, v] of Object.entries(wanted)) {
+    if (k === CODEX_KEY) {
+      if (typeof v !== "string" || !VALUE_RE.test(v)) throw new Error("invalid credential value");
+      codexKey = v;
+      continue;
+    }
     if (!(MANAGED_KEYS as readonly string[]).includes(k)) throw new Error("unsupported credential key");
     if (typeof v !== "string" || !VALUE_RE.test(v)) throw new Error("invalid credential value");
     clean[k as ManagedKey] = v;
@@ -57,5 +65,27 @@ export function applyCredentialEnv(home: string, wanted: Record<string, unknown>
   try { current = readFileSync(settingsPath, "utf8"); } catch { /* none yet */ }
   if (current !== next) writeAtomic(settingsPath, next);
   writeAtomic(markerPath, JSON.stringify({ keys: Object.keys(clean) }) + "\n");
-  return { applied: Object.keys(clean), removed };
+  const codex = applyCodexKey(home, codexKey);
+  return { applied: [...Object.keys(clean), ...(codex === "applied" ? [CODEX_KEY] : [])], removed: [...removed, ...(codex === "removed" ? [CODEX_KEY] : [])], ...(codex === "skipped" ? { skipped: [CODEX_KEY] } : {}) };
+}
+
+/** Writes (or removes) the shared OpenAI key as Codex's API-key login. A login the person made themselves is never touched. */
+function applyCodexKey(home: string, key: string | null): "applied" | "removed" | "skipped" | "none" {
+  const dir = join(home, ".codex");
+  const authPath = join(dir, "auth.json");
+  const markerPath = join(dir, ".paseo-together-managed");
+  const managed = existsSync(markerPath);
+  if (key === null) {
+    if (!managed) return "none";
+    try { rmSync(authPath, { force: true }); rmSync(markerPath, { force: true }); } catch { return "none"; }
+    return "removed";
+  }
+  if (existsSync(authPath) && !managed) return "skipped";
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const next = JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: key }) + "\n";
+  let current = "";
+  try { current = readFileSync(authPath, "utf8"); } catch { /* none yet */ }
+  if (current !== next) writeAtomic(authPath, next);
+  if (!managed) writeFileSync(markerPath, "managed by Paseo Together; delete this file to keep the login as your own\n", { mode: 0o600 });
+  return "applied";
 }

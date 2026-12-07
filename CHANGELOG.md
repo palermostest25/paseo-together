@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+- **In-app space switcher.** The green "P" tab inside the Paseo UI now opens a panel: see where you are (private or shared), switch with one click, or **Share with someone…** (creates a shared space, adds them, and switches you into it). No trip through the portal.
+- **OpenAI API keys as shared logins** (Admin → Shared logins → OpenAI API key, or `paseo-together add-login openai-key <name> <file>`): delivered to every environment as Codex's API-key login. A Codex login a person made themselves is never overwritten or removed. (A ChatGPT-subscription Codex login still cannot be shared: it uses rotating tokens.)
+- Database migration 4 (keeps all existing shared logins and grants).
+- Fix: the portal's "← Back to Paseo" link (0.3.3) remains for the portal pages.
+
 ## 0.3.3
 - Portal (including Admin) now has a "← Back to Paseo" link in the sidebar and top bar that returns to your open space.
 

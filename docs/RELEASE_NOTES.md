@@ -1,3 +1,7 @@
+## Paseo Together v0.4.0
+
+In-app space switcher (the "P" tab) with one-click "Share with someone…"; OpenAI API keys as shared logins for Codex; migration 4. Earlier notes follow.
+
 ## Paseo Together v0.3.3
 
 Portal: "← Back to Paseo" link on every portal page (including Admin). Also adds `sudo paseo-together add-login claude <name> <token-file>` to share a Claude token with everyone from the host. Everything below is v0.3.0 content that still applies.

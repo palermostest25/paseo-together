@@ -36,3 +36,12 @@ test("add-login stores the token privately, shares it with everyone, and never p
     assert.ok(!bad.stderr.includes("not a token"));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+import { validateSecret, ENV_FOR_KIND } from "../src/credentials.ts";
+test("OpenAI keys are accepted for Codex (delivered as CODEX_API_KEY) and Anthropic keys are not mistaken for them", () => {
+  const key = "sk-proj-" + "D".repeat(40);
+  assert.deepEqual(validateSecret("openai_api_key", key), { secret: key });
+  assert.ok("error" in validateSecret("openai_api_key", "sk-ant-api03-" + "B".repeat(40)));
+  assert.ok("error" in validateSecret("claude_token", key));
+  assert.equal(ENV_FOR_KIND.openai_api_key, "CODEX_API_KEY");
+});

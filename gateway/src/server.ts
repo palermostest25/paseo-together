@@ -480,7 +480,7 @@ export function createGateway(config: GatewayConfig, deps: { store?: Store } = {
         if (!idm && method === "GET") return sendJson(res, 200, { credentials: store.listCredentials().map(view) });
         if (!idm && method === "POST") {
           const b = await readJson(req);
-          const kind = b.kind === "claude_token" || b.kind === "anthropic_api_key" ? b.kind : null;
+          const kind = b.kind === "claude_token" || b.kind === "anthropic_api_key" || b.kind === "openai_api_key" ? b.kind : null;
           if (!kind) throw new HttpError(400, "Choose what kind of login this is.");
           const name = nameFrom(b.name);
           if (store.listCredentials().some((c) => c.name.toLowerCase() === name.toLowerCase())) throw new HttpError(409, "A shared login with that name already exists.");

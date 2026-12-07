@@ -1,23 +1,124 @@
 "use strict";
-// Injected into the Paseo web UI for signed-in browser sessions: a slim edge tab that links back to the portal
-// (projects, sharing, apps & devices, GitHub, account). Contains no data and no credentials.
-// Styled through the CSSOM, which the page's CSP allows.
+// Injected into the Paseo web UI for signed-in browser sessions. A slim edge tab opens a small panel to switch between
+// your private space and shared spaces, or to start sharing with someone, without leaving the Paseo UI.
+// It holds no secrets: it talks to the gateway's same-origin API with the signed-in session. Styled through the CSSOM (the page CSP forbids inline styles).
 (() => {
   if (window.__ptDock) return;
   window.__ptDock = true;
-  const a = document.createElement("a");
-  a.href = "/_pt/";
-  a.textContent = "P";
-  a.title = "Paseo Together: projects, sharing, apps & account";
-  a.setAttribute("aria-label", "Paseo Together: projects, sharing, apps and account");
-  Object.assign(a.style, {
-    position: "fixed", right: "0", top: "38%", zIndex: "2147483000",
-    width: "22px", height: "44px", borderRadius: "10px 0 0 10px", display: "flex", alignItems: "center", justifyContent: "center",
-    background: "#20744A", color: "#fff", font: "700 13px ui-sans-serif,system-ui,-apple-system,sans-serif", textDecoration: "none",
-    boxShadow: "0 2px 10px rgba(0,0,0,.35)", opacity: ".5", transition: "opacity .15s, width .15s", paddingRight: "env(safe-area-inset-right, 0px)",
-  });
-  const on = () => { a.style.opacity = "1"; a.style.width = "28px"; };
-  const off = () => { a.style.opacity = ".5"; a.style.width = "22px"; };
-  a.addEventListener("mouseenter", on); a.addEventListener("mouseleave", off); a.addEventListener("focus", on); a.addEventListener("blur", off);
-  (document.body || document.documentElement).appendChild(a);
+
+  // Keep in sync with KEEP in portal.js (a test checks they match): Paseo's own personal preferences survive a space switch.
+  const KEEP = new Set(["@paseo:app-settings", "@paseo:settings", "@paseo:settings-migrations", "@paseo:onboarding", "@paseo:changes-preferences",
+    "@paseo:keyboard-shortcut-overrides", "@paseo:preferred-editor", "@paseo:sidebar-callout-dismissals", "@paseo:client-id-v1"]);
+  async function wipeAppStorage() {
+    try { for (const k of Object.keys(localStorage)) if (!KEEP.has(k)) localStorage.removeItem(k); sessionStorage.clear(); } catch { /* storage unavailable */ }
+    try { if (window.indexedDB && indexedDB.databases) for (const d of await indexedDB.databases()) if (d.name) indexedDB.deleteDatabase(d.name); } catch { /* best effort */ }
+    try { if (window.caches) for (const k of await caches.keys()) await caches.delete(k); } catch { /* best effort */ }
+  }
+
+  const dark = !window.matchMedia || !window.matchMedia("(prefers-color-scheme: light)").matches;
+  const C = dark
+    ? { bg: "#1b1d1c", fg: "#ececec", muted: "#9aa09d", line: "#2c2f2e", hover: "#262928", accent: "#20744A", accentFg: "#ffffff" }
+    : { bg: "#ffffff", fg: "#1a1c1b", muted: "#5d6461", line: "#e3e6e4", hover: "#f1f3f2", accent: "#20744A", accentFg: "#ffffff" };
+  const FONT = "ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif";
+
+  function h(tag, props, ...kids) {
+    const n = document.createElement(tag);
+    const { style, ...rest } = props || {};
+    if (style) Object.assign(n.style, style);
+    for (const [k, v] of Object.entries(rest)) {
+      if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+      else if (v !== false && v != null) n.setAttribute(k, v === true ? "" : String(v));
+    }
+    for (const k of kids.flat()) if (k != null) n.append(k.nodeType ? k : document.createTextNode(String(k)));
+    return n;
+  }
+  const rowStyle = { display: "flex", alignItems: "center", gap: "10px", width: "100%", boxSizing: "border-box", padding: "9px 12px", border: "0", background: "transparent", color: C.fg, font: `500 14px ${FONT}`, textAlign: "left", cursor: "pointer", borderRadius: "8px", textDecoration: "none" };
+  const hover = (n) => { n.addEventListener("mouseenter", () => { if (!n.disabled) n.style.background = C.hover; }); n.addEventListener("mouseleave", () => { n.style.background = "transparent"; }); return n; };
+
+  let csrf = "", me = null, panel = null, tab = null;
+  async function api(method, path, body) {
+    const headers = {};
+    if (body !== undefined) headers["content-type"] = "application/json";
+    if (method !== "GET") headers["x-pt-csrf"] = csrf;
+    const r = await fetch("/_pt/api" + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: "same-origin" });
+    let j = {}; try { j = await r.json(); } catch { /* no body */ }
+    if (!r.ok) throw new Error(j.error || "Something went wrong.");
+    return j;
+  }
+  const load = async () => { me = await api("GET", "/me"); csrf = me.csrf; };
+  async function switchTo(id) {
+    await api("POST", "/spaces/open", { spaceId: id });
+    await wipeAppStorage();
+    location.reload();
+  }
+
+  function close() { if (panel) { panel.remove(); panel = null; } if (tab) tab.setAttribute("aria-expanded", "false"); document.removeEventListener("keydown", onKey, true); document.removeEventListener("pointerdown", onOutside, true); }
+  const onKey = (e) => { if (e.key === "Escape") { close(); tab && tab.focus(); } };
+  const onOutside = (e) => { if (panel && !panel.contains(e.target) && !tab.contains(e.target)) close(); };
+
+  function spaceLabel(s) { return s.kind === "personal" ? "Private" : (s.owner && s.role !== "owner" ? "Shared · " + s.owner : "Shared"); }
+
+  function render(body, note) {
+    const items = me.spaces.filter((s) => s.kind !== "archived").map((s) => {
+      const b = hover(h("button", { type: "button", role: "menuitemradio", "aria-checked": s.active ? "true" : "false", disabled: !s.ready && !s.active, style: rowStyle,
+        onclick: async () => { if (s.active) return close(); b.disabled = true; try { await switchTo(s.id); } catch (e) { b.disabled = false; render(body, e.message); } } },
+        h("span", { style: { width: "16px", color: C.accent, fontWeight: "700" } }, s.active ? "✓" : ""),
+        h("span", { style: { flex: "1", minWidth: "0", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, s.name),
+        h("span", { style: { color: C.muted, font: `400 12px ${FONT}` } }, s.ready ? spaceLabel(s) : "Preparing…")));
+      return b;
+    });
+    const create = hover(h("button", { type: "button", style: rowStyle, onclick: () => renderCreate(body) }, h("span", { style: { width: "16px", color: C.accent, fontWeight: "700" } }, "+"), "Share with someone…"));
+    const portal = hover(h("a", { href: "/_pt/", style: { ...rowStyle, color: C.muted, font: `400 13px ${FONT}` } }, h("span", { style: { width: "16px" } }), "Account, apps & admin"));
+    body.replaceChildren(...[
+      h("div", { style: { padding: "4px 12px 8px", color: C.muted, font: `600 11px ${FONT}`, letterSpacing: ".06em", textTransform: "uppercase" } }, "Where you're working"),
+      h("div", { role: "menu" }, items), h("div", { style: { height: "1px", background: C.line, margin: "6px 0" } }), create, portal,
+      note ? h("p", { role: "alert", style: { margin: "6px 12px 2px", color: "#e5484d", font: `400 12px ${FONT}` } }, note) : null].filter(Boolean));
+  }
+
+  function renderCreate(body) {
+    const name = h("input", { type: "text", maxlength: "60", "aria-label": "Name", placeholder: "Name, e.g. Me & Jay", style: inputStyle() });
+    const who = h("input", { type: "text", maxlength: "24", autocapitalize: "none", autocomplete: "off", "aria-label": "Their username", placeholder: "Their username, e.g. jay", style: inputStyle() });
+    const status = h("p", { role: "status", style: { margin: "6px 0 0", color: C.muted, font: `400 12px ${FONT}` } });
+    const go = h("button", { type: "submit", style: { ...rowStyle, width: "auto", justifyContent: "center", background: C.accent, color: C.accentFg, fontWeight: "600" } }, "Create and switch");
+    const back = hover(h("button", { type: "button", style: { ...rowStyle, width: "auto", color: C.muted }, onclick: () => render(body) }, "Back"));
+    const form = h("form", { style: { padding: "4px 12px 8px", display: "grid", gap: "8px" }, onsubmit: async (e) => {
+      e.preventDefault(); go.disabled = true; status.style.color = C.muted;
+      try {
+        const nm = name.value.trim() || "Shared"; const u = who.value.trim().replace(/^@/, "").toLowerCase();
+        if (!u) throw new Error("Type their username.");
+        status.textContent = "Creating…";
+        const { id } = await api("POST", "/spaces", { name: nm });
+        await api("POST", "/spaces/" + id + "/members", { username: u, role: "editor" });
+        status.textContent = "Setting up your shared space (a few seconds)…";
+        for (let i = 0; i < 45; i++) { await load(); const s = me.spaces.find((x) => x.id === id); if (s && s.ready) return void (await switchTo(id)); await new Promise((r) => setTimeout(r, 1500)); }
+        throw new Error("It is still being prepared. Try again from this menu in a moment.");
+      } catch (err) { status.style.color = "#e5484d"; status.textContent = err.message; go.disabled = false; }
+    } },
+      h("p", { style: { margin: "0", color: C.muted, font: `400 12px ${FONT}` } }, "Everything inside a shared space is visible to everyone in it. Your private space stays private."),
+      name, who, h("div", { style: { display: "flex", gap: "8px" } }, go, back), status);
+    body.replaceChildren(h("div", { style: { padding: "4px 12px 8px", color: C.muted, font: `600 11px ${FONT}`, letterSpacing: ".06em", textTransform: "uppercase" } }, "New shared space"), form);
+    who.focus();
+  }
+  function inputStyle() { return { width: "100%", boxSizing: "border-box", padding: "9px 10px", borderRadius: "8px", border: `1px solid ${C.line}`, background: "transparent", color: C.fg, font: `400 14px ${FONT}` }; }
+
+  async function open() {
+    if (panel) return close();
+    tab.setAttribute("aria-expanded", "true");
+    const body = h("div", { style: { padding: "8px 4px" } }, h("p", { style: { margin: "8px 12px", color: C.muted, font: `400 13px ${FONT}` } }, "Loading…"));
+    panel = h("div", { role: "dialog", "aria-label": "Switch space", style: { position: "fixed", right: "34px", top: "30%", width: "300px", maxWidth: "calc(100vw - 48px)", maxHeight: "70vh", overflow: "auto", zIndex: "2147483001",
+      background: C.bg, color: C.fg, border: `1px solid ${C.line}`, borderRadius: "12px", boxShadow: "0 12px 40px rgba(0,0,0,.4)", fontFamily: FONT } }, body);
+    document.body.appendChild(panel);
+    panel.setAttribute("tabindex", "-1"); panel.style.outline = "none"; panel.focus(); // keys go to the panel first, so the app's own shortcuts cannot swallow Escape
+    panel.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true); document.addEventListener("pointerdown", onOutside, true);
+    try { await load(); render(body); } catch (e) { body.replaceChildren(h("p", { style: { margin: "8px 12px", color: "#e5484d", font: `400 13px ${FONT}` } }, "Could not load: " + e.message), hover(h("a", { href: "/_pt/", style: rowStyle }, "Open account page"))); }
+  }
+
+  tab = h("button", { type: "button", title: "Paseo Together: switch space, share, account", "aria-label": "Paseo Together: switch space, share, account", "aria-haspopup": "dialog", "aria-expanded": "false", onclick: open,
+    style: { position: "fixed", right: "0", top: "38%", zIndex: "2147483000", width: "22px", height: "44px", borderRadius: "10px 0 0 10px", border: "0", padding: "0", display: "flex", alignItems: "center", justifyContent: "center",
+      background: "#20744A", color: "#fff", font: `700 13px ${FONT}`, cursor: "pointer", boxShadow: "0 2px 10px rgba(0,0,0,.35)", opacity: ".5", transition: "opacity .15s, width .15s" } }, "P");
+  const on = () => { tab.style.opacity = "1"; tab.style.width = "28px"; };
+  const off = () => { tab.style.opacity = ".5"; tab.style.width = "22px"; };
+  tab.addEventListener("mouseenter", on); tab.addEventListener("mouseleave", off); tab.addEventListener("focus", on); tab.addEventListener("blur", off);
+  (document.body || document.documentElement).appendChild(tab);
 })();

@@ -3,13 +3,14 @@ import type { CredentialVault } from "./vault.ts";
 import type { WorkerHub } from "./workerctl.ts";
 
 /** Which environment variable Claude Code reads for each kind of shared login. */
-export const ENV_FOR_KIND: Record<CredentialKind, string> = { claude_token: "CLAUDE_CODE_OAUTH_TOKEN", anthropic_api_key: "ANTHROPIC_API_KEY" };
+export const ENV_FOR_KIND: Record<CredentialKind, string> = { claude_token: "CLAUDE_CODE_OAUTH_TOKEN", anthropic_api_key: "ANTHROPIC_API_KEY", openai_api_key: "CODEX_API_KEY" };
 const SECRET_RE = /^[A-Za-z0-9._~+\-/=]+$/;
 
 export function validateSecret(kind: CredentialKind, raw: unknown): { secret: string } | { error: string } {
   if (typeof raw !== "string") return { error: "Paste the token or key." };
   const secret = raw.trim();
   if (secret.length < 20 || secret.length > 2048 || !SECRET_RE.test(secret)) return { error: "That does not look like a valid token: it must be one unbroken string with no spaces or quotes." };
+  if (kind === "openai_api_key") return secret.startsWith("sk-") && !secret.startsWith("sk-ant-") ? { secret } : { error: "An OpenAI API key starts with sk-. Create one at platform.openai.com/api-keys." };
   if (!secret.startsWith("sk-ant-")) return { error: kind === "claude_token" ? "A Claude token starts with sk-ant-. Run `claude setup-token` and paste what it prints." : "An Anthropic API key starts with sk-ant-." };
   return { secret };
 }

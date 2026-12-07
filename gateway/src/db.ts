@@ -115,6 +115,38 @@ CREATE TABLE credential_grants (
 CREATE INDEX credential_grants_user ON credential_grants(user_id);
 `,
   },
+  {
+    version: 4,
+    name: "openai_api_key_credentials",
+    sql: `
+-- Allow a third kind of shared login (an OpenAI API key for Codex). SQLite cannot alter a CHECK, so rebuild both tables,
+-- keeping every row. The grants table is emptied first so dropping credentials cannot cascade-delete anyone's access.
+CREATE TEMP TABLE _g AS SELECT * FROM credential_grants;
+CREATE TEMP TABLE _c AS SELECT * FROM credentials;
+DROP TABLE credential_grants;
+DROP TABLE credentials;
+CREATE TABLE credentials (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  kind TEXT NOT NULL CHECK (kind IN ('claude_token','anthropic_api_key','openai_api_key')),
+  hint TEXT NOT NULL,
+  everyone INTEGER NOT NULL DEFAULT 0,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE credential_grants (
+  credential_id INTEGER NOT NULL REFERENCES credentials(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (credential_id, user_id)
+);
+CREATE INDEX credential_grants_user ON credential_grants(user_id);
+INSERT INTO credentials SELECT id, name, kind, hint, everyone, created_by, created_at, updated_at FROM _c;
+INSERT INTO credential_grants SELECT credential_id, user_id FROM _g;
+DROP TABLE _g;
+DROP TABLE _c;
+`,
+  },
 ];
 
 export function openDb(path: string): DB {
